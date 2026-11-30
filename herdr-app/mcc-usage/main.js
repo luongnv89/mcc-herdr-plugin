@@ -12,7 +12,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { exec, home, theme, run, layout, props, nextCommand, readTextFile, window as appWindow } from "herdr";
-import { parse, firstError, notices, details, updatedLabel, blockHeight, SIZES, level, isStale, staleAge, unreadable, hasProblem } from "./usage.js";
+import { parse, ordered, liveIssues, firstWindow, spendShort, spendPercent, firstError, notices, details, updatedLabel, blockHeight, SIZES, level, isStale, staleAge, unreadable, hasProblem } from "./usage.js";
 import { parseProcStat, cpuPercent, parseMeminfo, parseVmStat, parseIostat, netDevNames, parseNetDev, parseNetstat, rate, step, formatPair, formatRate, shortBytes, memPercent, readout, label, statsTip } from "./system.js";
 
 const POLL = 30000;
@@ -90,7 +90,7 @@ export default class Usage extends View {
       try {
         const r = await this.mcc(["usage", "--json-v2"]);
         try {
-          this.profiles = parse(r.stdout);
+          this.profiles = ordered(parse(r.stdout));
           this.error = null;
           this.refreshError = null;
         } catch (e) { this.error = firstError(r.stderr) || e.message; }
@@ -114,8 +114,7 @@ export default class Usage extends View {
         const r = await this.mcc(["usage", "--all", "--json-v2"]);
         try {
           const live = parse(r.stdout);
-          this.issues = {};
-          for (const p of live) if (p.status !== "ok") this.issues[p.name] = p.reason;
+          this.issues = liveIssues(live);
           this.lastLive = Date.now();
           this.refreshError = null;
         } catch (e) { this.refreshError = firstError(r.stderr) || e.message; }
@@ -288,7 +287,17 @@ export default class Usage extends View {
       .when(Boolean(age), (el) => el.child(h_flex().flex_none().gap(2).items_center().text_size(10.5).text_color(t.dim)
         .child(svg("mods/workspace-chrome/clock.svg").size(10)).child(age)))
       .when(unreadable(p), (el) => el.child(div().w(METER * 2 + 6).flex_none().text_right().text_size(11).text_color(t.dim).truncate().child("unavailable")))
-      .when(!unreadable(p), (el) => el.child(this.meter(t, p.five, stale)).child(this.meter(t, p.week, stale)));
+      .when(p.apiKey, (el) => el.child(this.spend(t, p)))
+      .when(!p.apiKey && !unreadable(p), (el) => el.child(this.meter(t, firstWindow(p)[1], stale)).child(this.meter(t, p.week, stale)));
+  }
+
+  // An API-key profile's spend this month, in place of the two meters, in the
+  // usage colours of its budget when it has one. The short form keeps its percent
+  // and !/!! inside the box; the budget is in the tooltip.
+  spend(t, p) {
+    const pct = spendPercent(p);
+    return div().w(METER * 2 + 6).flex_none().text_right().text_size(11).truncate()
+      .text_color(pct == null ? (p.cost == null ? t.dim : t.foreground) : this.tone(t, Math.round(pct))).child(spendShort(p));
   }
 
   // CPU and memory take the usage thresholds' colours; unread ones show dim.
@@ -331,7 +340,13 @@ export default class Usage extends View {
   // The rail: one 5-hour percent per account, the rest in the tooltip. Like the
   // full rows, stale numbers show dim and an account with a problem gets a ⚠.
   railRow(t, p, now) {
-    const w = p.five, issue = this.issues[p.name];
+    const w = firstWindow(p)[1], issue = this.issues[p.name];
+    if (p.apiKey) {
+      const pct = spendPercent(p);
+      return h_flex().id(`mu-${p.name}`).h(24).flex_none().items_center().justify_center().text_size(11.5)
+        .tooltip(details(p, issue, now))
+        .child(div().text_color(pct == null ? t.dim : this.tone(t, Math.round(pct))).child(pct == null ? "$" : `$${Math.round(pct)}%`));
+    }
     return h_flex().id(`mu-${p.name}`).h(24).flex_none().gap(2).items_center().justify_center().text_size(11.5)
       .tooltip(details(p, issue, now))
       .when(hasProblem(p, issue), (el) => el.child(div().text_color(t.ansi3).child("⚠")))

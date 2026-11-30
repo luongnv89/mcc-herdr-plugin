@@ -2,10 +2,19 @@
 // The 5-hour and weekly Claude Code usage of every account mcc manages, read from
 // `mcc usage --json-v2`. It sits at the bottom-left of the tab, under the sidebar's
 // agent list. Refresh looks every account up live (`mcc usage --all`); collapse
-// shrinks the pane so the panes above get the room back. A line under the title
-// shows this machine's CPU, memory and network, sampled every 5 seconds.
+// shrinks the pane so the panes above get the room back. `d` swaps the bars for what
+// else mcc knows: when each account was last used, when its login ends, how old its
+// numbers are and when its windows reset. Devin, which has a daily window instead of
+// a 5-hour one, shows it, and an API-key profile its spend this month. Two lines under
+// the title show this machine's CPU, memory and disk space, then its network and disk
+// read/write speed, sampled every 5 seconds. A ► marks the profile mcc would start in
+// the folder of the pane you work in (`mcc here`), and follows you from pane to pane.
+//
+// Ported from rex-mcc (luongnv89/rex-extensions, mcc/panel.js): keep the two alike,
+// except for how each talks to its multiplexer.
 "use strict";
-const { execFile, execFileSync } = require("node:child_process");
+// oxlint-disable no-control-regex -- matching terminal escapes and control characters is on purpose here
+const { execFile } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -19,14 +28,29 @@ const STATE = process.env.HERDR_PLUGIN_STATE_DIR || path.join(os.tmpdir(), "mcc-
 const POLL = 30000;
 const CACHE_TIMEOUT = 15000;
 const LIVE_TIMEOUT = 120000;
-// The expanded pane never takes more than this share of the split it lives in.
+// A fit never gives the expanded pane more than this share of the split it lives in.
 const MAX_SHARE = 0.6;
+// Except the snap back after a drag, and a fit for new content, which may take nearly
+// all of it to show every account: the pane above keeps a sliver.
+const GROW_SHARE = 0.99;
 // A row whose numbers are older than this says how old they are.
 const STALE = 3600000;
 // The machine's stats change by the second, so they're sampled more often than usage,
 // and no command that reads them may run into the next sample.
 const STATS = 5000;
 const STATS_TIMEOUT = 4000;
+// The online and disk activity dots on a narrow stats line blink on and off at this pace.
+const BLINK = 1000;
+// A refresh spins at least this long, so a quick one is still seen, and then says
+// how it went on its button for FLASH.
+const MIN_SPIN = 700;
+const FLASH = 2500;
+// How often the panel looks at which pane you work in and its folder. Each look is
+// one `herdr api snapshot`; `mcc here` runs only when the folder changes.
+const LOCATE = 2000;
+const HERE_TIMEOUT = 3000;
+// How long a call to Herdr may take.
+const HERDR_TIMEOUT = 5000;
 
 // ── Terminal ────────────────────────────────────────────────────────────────
 
@@ -90,20 +114,28 @@ function findMcc(env = process.env) {
 }
 
 // Resolves for any exit code; `error` is set only when the program can't start or times out.
-function run(cmd, args, timeout) {
+// A `cwd` that doesn't exist counts as the program not starting (ENOENT).
+function run(cmd, args, timeout, cwd) {
   return new Promise((resolve) => {
-    execFile(cmd, args, { encoding: "utf8", timeout, maxBuffer: 8 << 20, env: { ...process.env, NO_COLOR: "1" } },
+    execFile(cmd, args, { encoding: "utf8", timeout, maxBuffer: 8 << 20, env: { ...process.env, NO_COLOR: "1" }, ...(cwd ? { cwd } : {}) },
       (error, stdout, stderr) => resolve({ code: error?.code ?? 0, error: error && (error.code === "ENOENT" || error.killed) ? error : null, stdout, stderr }));
   });
 }
 
 const usageWindow = (w) => (w && typeof w.percent === "number" ? { percent: w.percent, resetsAt: w.resets_at ?? null } : null);
 
-// `mcc usage --json-v2` → one row per profile.
+const usd = (v) => (Number.isFinite(v) ? v : null);
+
+// `mcc usage --json-v2` → one row per profile. Devin (`provider: "devin"`) has a
+// daily window instead of a 5-hour one, and an overage balance; mcc leaves both
+// keys out for Claude Code profiles. An API-key profile (`auth: "api_key"`, mcc
+// #132) has no window at all, but its estimated spend this month on this machine
+// and the budget set for it; each is left out when unknown.
 function parse(stdout) {
   const doc = JSON.parse(stdout);
   if (doc?.schema !== 2 || !Array.isArray(doc.profiles)) throw new Error(`unexpected mcc output (schema ${doc?.schema ?? "?"}); update mcc`);
-  return doc.profiles.map((p) => ({
+  return doc.profiles.map((p, i) => ({
+    index: i + 1, // the account's number in the table, from 1
     name: clean(p.name),
     isDefault: Boolean(p.is_default),
     status: p.usage?.status ?? "unavailable",
@@ -114,7 +146,26 @@ function parse(stdout) {
     updatedAt: p.usage?.updated_at ?? null,
     loginWarning: Boolean(p.login_warning),
     loginExpiresAt: p.login_expires_at ?? null,
+    lastActivity: p.last_activity ?? null,
+    provider: p.provider === "devin" ? "devin" : "claude",
+    day: usageWindow(p.usage?.daily),
+    overage: usd(p.usage?.overage_usd),
+    apiKey: p.auth === "api_key",
+    cost: usd(p.usage?.est_cost_usd),
+    budget: usd(p.usage?.budget_usd),
   }));
+}
+
+// `mcc here`, run in a folder → the profile `mcc run` would start there, from its
+// first line: Here: `NAME` — REASON, or Here: `NAME` (LABEL) — REASON for a profile
+// with an account label (mcc 0.13). Only a project default counts, set on that
+// folder or inherited from a parent; mcc names `default` when there is none ("no
+// project default here or in a parent folder"), and that's no default for the folder.
+// Any other line, from an older mcc or a new wording, names nothing.
+const HERE = /^Here: `([^`]+)`(?: \(.*\))? — (?:the default for |inherited from parent folder )/;
+function parseHere(stdout) {
+  const m = String(stdout ?? "").split("\n")[0].match(HERE);
+  return (m && clean(m[1])) || null;
 }
 
 // The first line of mcc's stderr that isn't its --all risk notice.
@@ -127,12 +178,62 @@ const REASONS = {
 };
 const NEEDS_LOGIN = new Set(["not_logged_in", "token_expired", "unauthorized"]);
 const reasonText = (r) => REASONS[r] ?? (r ? String(r).replace(/_/g, " ") : "unavailable");
-const loginCommand = (p) => `mcc login ${p.isDefault ? "default" : p.name}`;
+// Devin keeps its own login, which mcc never touches: its CLI signs in again.
+const loginCommand = (p) => (p.provider === "devin" ? "devin auth login" : `mcc login ${p.isDefault ? "default" : p.name}`);
+// When a login ends, for a notice: "login ends in 3h05", "login ended", or "login ends soon".
+function loginEnds(iso, now = Date.now()) {
+  const left = until(iso, now);
+  return left === "now" ? "login ended" : left ? `login ends in ${left}` : "login ends soon";
+}
+// Devin's overage balance, as mcc prints it: $3.50.
+const dollars = (v) => `$${v.toFixed(2)}`;
+
+// An API-key profile has no Claude login: mcc gives its row the status a profile
+// without one has (`no_data` from the cache, `not_logged_in` live) only so older
+// readers still understand it. Nothing is wrong with it, and `mcc login` refuses it.
+const hasIssue = (p) => !p.apiKey && p.status !== "ok";
+
+// The table's order: every account with a weekly window, Claude Code or not (Devin),
+// by its weekly use, least to most, as `mcc usage` sorts by default; then those
+// without one; then the API-key profiles, which have no window. Ties keep mcc's
+// order. Each row is numbered again in this order.
+function ordered(profiles) {
+  const rank = (p) => (p.apiKey ? 2 : p.week ? 0 : 1);
+  return profiles
+    .map((p, i) => [p, i])
+    .sort(([a, i], [b, j]) => rank(a) - rank(b) || (rank(a) === 0 ? a.week.percent - b.week.percent : 0) || i - j)
+    .map(([p], i) => ({ ...p, index: i + 1 }));
+}
+// What a refresh found wrong, by account name.
+const liveIssues = (live) => Object.fromEntries(live.filter(hasIssue).map((p) => [p.name, p.reason]));
+
+// An API-key profile's spend against its budget, in percent, when it has both.
+const spendPercent = (p) => (p.cost != null && p.budget > 0 ? (p.cost / p.budget) * 100 : null);
+// Its spend, longest form first, as mcc says it: est. $1.50 this month of $50.00
+// budget (3%). The row takes the first that fits.
+function spendTexts(p) {
+  if (p.reason === "disabled") return [reasonText(p.reason)];
+  const pct = spendPercent(p);
+  const r = pct == null ? null : Math.round(pct);
+  const mark = r == null ? "" : flag(r);
+  const share = r == null ? "" : ` (${r}%${mark})`;
+  if (p.cost == null && p.budget != null) return [`no cost recorded yet; ${dollars(p.budget)} budget`, `no cost yet; ${dollars(p.budget)}`, "no cost yet", "—"];
+  if (p.cost == null) return ["no cost recorded yet", "no cost yet", "—"];
+  const c = dollars(p.cost);
+  if (p.budget == null) return [`est. ${c} this month`, `${c} this month`, c];
+  const b = dollars(p.budget);
+  // Without room for the share, the amount keeps mcc's `!`/`!!` (flag) from 80% of
+  // the budget, so the color isn't the only sign of it; the bare amount is what's
+  // left when even that doesn't fit.
+  return [`est. ${c} this month of ${b} budget${share}`, `${c} this month of ${b}${share}`, `${c} of ${b}${share}`, `${c}${share}`, ...(mark ? [`${c}${mark}`] : []), c];
+}
+const spendText = (p, max) => spendTexts(p).find((t) => width(t) <= max) ?? fit(spendTexts(p).at(-1), max);
 
 // ── Machine ─────────────────────────────────────────────────────────────────
-// Ported from herdr-app/mcc-usage/system.js: keep the two copies the same (the
-// tests check they agree). A metric is a value, `undefined` before there is one
-// (a rate needs two samples), or `null` when it can't be read.
+// Ported from herdr-app/mcc-usage/system.js: keep the parsers the two share the
+// same (the tests check they agree). The disk space and disk I/O are only in this
+// panel. A metric is a value, `undefined` before there is one (a rate needs two
+// samples), or `null` when it can't be read.
 
 // Interfaces that carry no traffic of their own (containers, VPNs, bridges), so
 // counting them would count the same bytes twice. Used when Linux can't say.
@@ -225,16 +326,56 @@ function parseNetstat(text) {
   return seen ? { rx, tx } : null;
 }
 
-// Bytes per second between two counter samples ({ rx, tx, at } with `at` in ms).
-// Counters that went backwards (an interface gone) count as no traffic.
+// /proc/diskstats (Linux) → bytes read and written so far by the whole physical disks.
+// After the name come reads, merged, sectors read, ms, writes, merged, sectors written;
+// a sector there is always 512 bytes. A partition counts again in its disk, and loop,
+// RAM, device-mapper and RAID devices sit on real disks, so only whole disks count.
+// `isDisk(name)` (true/false, or undefined when it doesn't know) beats the name list.
+const WHOLE_DISK = /^(?:[shv]d[a-z]+|xvd[a-z]+|nvme\d+n\d+|mmcblk\d+)$/;
+function parseDiskstats(text, isDisk) {
+  let read = 0, write = 0, seen = 0;
+  for (const line of String(text ?? "").split("\n")) {
+    const f = line.trim().split(/\s+/);
+    if (f.length < 10) continue;
+    const r = num(f[5]), w = num(f[9]);
+    if (Number.isNaN(num(f[0])) || Number.isNaN(r) || Number.isNaN(w)) continue;
+    seen++;
+    if (!(isDisk?.(f[2]) ?? WHOLE_DISK.test(f[2]))) continue;
+    read += r * 512; write += w * 512;
+  }
+  return seen ? { read, write } : null;
+}
+
+// `ioreg -r -c IOBlockStorageDevice -l -w0 -d2` (macOS) → the same, from the
+// statistics of each disk's driver. Disk images (a "Virtual Interface" backed by a
+// "File") are left out: what they read and write goes through a real disk too.
+function parseIoreg(text) {
+  let read = 0, write = 0, seen = 0;
+  for (const dev of String(text ?? "").split(/^(?=\+-o )/m)) {
+    const image = /"Physical Interconnect"\s*=\s*"Virtual Interface"|"Physical Interconnect Location"\s*=\s*"File"/.test(dev);
+    for (const [, stats] of dev.matchAll(/"Statistics"\s*=\s*\{([^}]*)\}/g)) {
+      const r = Number(/"Bytes \(Read\)"=(\d+)/.exec(stats)?.[1]), w = Number(/"Bytes \(Write\)"=(\d+)/.exec(stats)?.[1]);
+      if (!Number.isFinite(r) || !Number.isFinite(w)) continue;
+      seen++;
+      if (!image) { read += r; write += w; }
+    }
+  }
+  return seen ? { read, write } : null;
+}
+
+// Bytes per second between two counter samples, for each count in them ({ rx, tx }
+// or { read, write }, with `at` in ms). A counter that went backwards (an interface
+// or a disk gone) counts as nothing.
 function rate(prev, cur) {
   if (!prev || !cur) return null;
   const s = (cur.at - prev.at) / 1000;
   if (!(s > 0)) return null;
-  return { rx: Math.max(0, cur.rx - prev.rx) / s, tx: Math.max(0, cur.tx - prev.tx) / s };
+  const out = {};
+  for (const [k, v] of Object.entries(cur)) if (k !== "at") out[k] = Math.max(0, v - (prev[k] ?? v)) / s;
+  return out;
 }
 
-// A metric worked out from two samples (CPU, network) after a new one:
+// A metric worked out from two samples (CPU, network, disk I/O) after a new one:
 // null when it failed, undefined until there are two. `base` is kept for the next.
 function step(base, cur, delta) {
   if (!cur) return { value: null, base: null };
@@ -270,6 +411,33 @@ function formatPair(used, total) {
 }
 
 const memPercent = (m) => (m && m.total > 0 ? (100 * m.used) / m.total : null);
+// The same for the disk: { used, total } in bytes, so the percent agrees with the pair shown.
+const diskPercent = memPercent;
+
+// fs.statfs → bytes used and in all. Blocks count in the fragment size, which older
+// Node doesn't report, so the block size stands in for it then.
+function parseStatfs(s) {
+  const size = Number(s?.frsize) > 0 ? Number(s.frsize) : Number(s?.bsize);
+  const blocks = Number(s?.blocks), free = Number(s?.bfree);
+  if (!(size > 0) || !(blocks > 0) || !(free >= 0) || free > blocks) return null;
+  return { used: (blocks - free) * size, total: blocks * size };
+}
+
+// The disk the system runs from, or null when it can't be read: no fs.statfs (it
+// came in Node 18.15), a call that throws or fails, or no answer within `timeout`.
+// On macOS statfs("/") counts the whole APFS container, as Finder does; `df /`
+// counts only the sealed system volume, a sliver of it.
+async function readDisk(statfs = fs.promises.statfs, timeout = STATS_TIMEOUT) {
+  let timer;
+  try {
+    const late = new Promise((resolve) => { timer = setTimeout(resolve, timeout, null); });
+    return parseStatfs(await Promise.race([statfs("/"), late]));
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // A run() result → what `parse` makes of its output, or null when the program
 // failed: it couldn't start or timed out (error: run() reports a kill as code 0),
@@ -298,42 +466,75 @@ function linuxVirtual(name) {
   return virtualNet.get(name);
 }
 
+// The same for block devices: /sys/block lists whole disks only, and
+// /sys/devices/virtual/block the ones that aren't physical (loop, RAM, device-mapper).
+const blockDisk = new Map();
+function linuxDisk(name) {
+  if (!blockDisk.has(name)) {
+    const sys = fs.existsSync("/sys/block");
+    blockDisk.set(name, sys ? fs.existsSync(path.join("/sys/block", name)) && !fs.existsSync(path.join("/sys/devices/virtual/block", name)) : undefined);
+  }
+  return blockDisk.get(name);
+}
+
 const readText = (file) => fs.promises.readFile(file, "utf8").catch(() => null);
+
+// Online: some interface has an address other than loopback or link-local (169.254/16,
+// fe80::/10), the ones a machine gives itself with no network. Read locally, so it says
+// this machine is on a network, not that the internet answers; it sends nothing.
+function isOnline(ifaces) {
+  if (!ifaces || typeof ifaces !== "object") return null;
+  return Object.values(ifaces).some((addrs) => (addrs || []).some((a) => {
+    if (!a || a.internal || !a.address) return false;
+    const v6 = a.family === "IPv6" || a.family === 6;
+    return v6 ? !/^fe[89ab]/i.test(a.address) : !a.address.startsWith("169.254.");
+  }));
+}
+function readOnline(list = os.networkInterfaces) {
+  try { return isOnline(list()); } catch { return null; }
+}
 
 // One reading of each source; null for one that failed. Programs by absolute path:
 // Herdr's PATH may be thinner than your shell's.
 async function readStats() {
-  const at = Date.now(), cpu = cpuTimes();
+  const at = Date.now(), cpu = cpuTimes(), online = readOnline();
   if (process.platform === "darwin") {
-    const [vm, ns] = await Promise.all([run("/usr/bin/vm_stat", [], STATS_TIMEOUT), run("/usr/sbin/netstat", ["-ibn"], STATS_TIMEOUT)]);
-    return { cpu, mem: readout(vm, (t) => parseVmStat(t, os.totalmem())), net: readout(ns, parseNetstat), at };
+    const [vm, ns, io, disk] = await Promise.all([
+      run("/usr/bin/vm_stat", [], STATS_TIMEOUT),
+      run("/usr/sbin/netstat", ["-ibn"], STATS_TIMEOUT),
+      run("/usr/sbin/ioreg", ["-r", "-c", "IOBlockStorageDevice", "-l", "-w0", "-d2"], STATS_TIMEOUT),
+      readDisk(),
+    ]);
+    return { cpu, mem: readout(vm, (t) => parseVmStat(t, os.totalmem())), disk, net: readout(ns, parseNetstat), io: readout(io, parseIoreg), online, at };
   }
-  const [mem, dev] = await Promise.all([readText("/proc/meminfo"), readText("/proc/net/dev")]);
-  return { cpu, mem: mem ? parseMeminfo(mem) : null, net: dev ? parseNetDev(dev, linuxVirtual) : null, at };
+  const [mem, dev, ds, disk] = await Promise.all([readText("/proc/meminfo"), readText("/proc/net/dev"), readText("/proc/diskstats"), readDisk()]);
+  return { cpu, mem: mem ? parseMeminfo(mem) : null, disk, net: dev ? parseNetDev(dev, linuxVirtual) : null, io: ds ? parseDiskstats(ds, linuxDisk) : null, online, at };
 }
 
 // Turn a reading into what the stats line shows, keeping it as the base for the next.
 function applyStats(r) {
   const cpu = step(ui.cpuBase, r.cpu, cpuPercent);
   const net = step(ui.netBase, r.net ? { ...r.net, at: r.at } : null, rate);
+  const io = step(ui.ioBase, r.io ? { ...r.io, at: r.at } : null, rate);
   ui.cpuBase = cpu.base;
   ui.netBase = net.base;
-  ui.stats = { cpu: cpu.value, mem: r.mem, net: net.value };
+  ui.ioBase = io.base;
+  ui.stats = { cpu: cpu.value, mem: r.mem, disk: r.disk, net: net.value, io: io.value, online: r.online };
 }
 
 // Start the stats over: the next sample sets new bases, so the first CPU percent and
-// rate after a collapse or expand cover only the time since.
+// rates after a collapse or expand cover only the time since.
 function resetStats() {
   ui.stats = {};
-  ui.cpuBase = ui.netBase = null;
+  ui.cpuBase = ui.netBase = ui.ioBase = null;
 }
 
 // Each metric that can't be read shows "unavailable" on its own; none of it touches
-// the usage rows or their errors, and the stats line never changes the pane's height.
+// the usage rows or their errors, and the stats lines never change the pane's height.
 async function sampleStats() {
   if (ui.sampling) return;
   ui.sampling = true;
-  try { applyStats(await readStats()); } catch { applyStats({ cpu: null, mem: null, net: null, at: Date.now() }); }
+  try { applyStats(await readStats()); } catch { applyStats({ cpu: null, mem: null, disk: null, net: null, io: null, online: null, at: Date.now() }); }
   ui.sampling = false;
   draw();
 }
@@ -351,6 +552,26 @@ function until(iso, now = Date.now()) {
   const h = Math.floor(m / 60);
   if (h < 24) return `${h}h${String(m % 60).padStart(2, "0")}`;
   return `${Math.floor(h / 24)}d${h % 24}h`;
+}
+
+// Time since `iso`, short: now, 7m, 3h, 2d.
+function since(iso, now = Date.now()) {
+  const s = (now - Date.parse(iso)) / 1000;
+  if (!Number.isFinite(s)) return "";
+  if (s < 60) return "now";
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h`;
+  return `${Math.floor(s / 86400)}d`;
+}
+
+// A reset as a clock time, in `tz` (the machine's own when unset): 13:10 within a
+// day, else with the weekday, Fri 18:00. mcc prints it the same way, after the countdown.
+function clock(iso, now = Date.now(), tz) {
+  const t = Date.parse(iso);
+  if (!iso || !Number.isFinite(t)) return "";
+  const opts = { hour: "2-digit", minute: "2-digit", hourCycle: "h23", ...(tz ? { timeZone: tz } : {}) };
+  if (t - now >= 86400000) opts.weekday = "short";
+  try { return new Intl.DateTimeFormat("en-GB", opts).format(new Date(t)).replace(",", ""); } catch { return ""; }
 }
 
 function ago(iso, now = Date.now()) {
@@ -391,95 +612,258 @@ function cell(label, w, bw, reset, now) {
 }
 const cellWidthFor = (bw, reset) => 3 + (bw ? bw + 1 : 0) + 6 + (reset ? 7 : 0);
 
-// How a row is laid out at `cols`: the widest that fits, dropping bars, then the countdown.
-function columns(cols, nameWidth) {
-  const fixed = 1 + nameWidth + 2 + 2 + 2; // indent, name, gap, gap between windows, marker
-  for (const reset of [true, false]) {
-    const room = cols - fixed - 2 * cellWidthFor(0, reset);
-    const bw = Math.min(12, Math.floor(room / 2) - 1);
-    if (bw >= 4) return { nameWidth, bw, reset };
-    if (room >= 0 && reset) return { nameWidth, bw: 0, reset };
+// The window a row shows first: the 5-hour one, or Devin's daily one.
+const firstWindow = (p) => (p.provider === "devin" ? ["1d", p.day] : ["5h", p.five]);
+
+const isStale = (p, now = Date.now()) => Boolean(p.updatedAt) && now - Date.parse(p.updatedAt) > STALE;
+
+// The columns after the windows, as mcc's LAST ACTIVE and LOGIN ENDS: how long since
+// each account was last used and how long before its login runs out. Each shows only
+// when some account has a value for it; `stale` keeps room for a row's "1h ago".
+function extrasFor(profiles, now = Date.now()) {
+  return { active: profiles.some((p) => p.lastActivity), login: profiles.some((p) => p.loginExpiresAt), stale: profiles.some((p) => isStale(p, now)) };
+}
+// "  seen 23h" is 11 wide, "  login 29d23h" 14, " 30d ago" 8.
+const STALE_WIDTH = 8;
+const extrasWidth = (x) => (x?.active ? 11 : 0) + (x?.login ? 14 : 0) + (x?.stale ? STALE_WIDTH : 0);
+// The extra columns appear only while the bars can stay this wide beside them.
+const EXTRAS_MIN_BAR = 8;
+
+function extraCells(p, x, now) {
+  let out = "";
+  if (x.active) out += "  " + dim("seen ") + dim(padEnd((p.lastActivity && since(p.lastActivity, now)) || "—", 4));
+  if (x.login) {
+    const left = p.loginExpiresAt ? until(p.loginExpiresAt, now) : "";
+    out += "  " + dim("login ") + (p.loginWarning ? yellow : dim)(padEnd(left === "now" ? "ended" : left || "—", 6));
   }
-  const room = cols - fixed - 2 * cellWidthFor(0, false);
-  if (nameWidth + room >= 4) return { nameWidth: nameWidth + Math.min(0, room), bw: 0, reset: false };
-  // Too narrow for two cells: "name 12/81%!" (the 5-hour, then the weekly percent).
-  return { nameWidth: Math.max(1, Math.min(nameWidth, cols - 14)), compact: true };
+  return out;
 }
 
-function row(p, layout, issue, now = Date.now()) {
+// How a row is laid out at `cols`: the widest that fits, dropping the extra columns,
+// then bars, then the countdown. `indexWidth` is the width of the widest account
+// number; `extras` (from extrasFor) the extra columns there's data for.
+function columns(cols, nameWidth, indexWidth = 1, extras = null) {
+  const lead = indexWidth + 1; // the account number and the space after it
+  const fixed = 1 + lead + nameWidth + 2 + 2 + 2; // indent, number, name, gap, gap between windows, marker
+  if (extras && (extras.active || extras.login)) {
+    const room = cols - fixed - extrasWidth(extras) - 2 * cellWidthFor(0, true);
+    const bw = Math.min(20, Math.floor(room / 2) - 1);
+    if (bw >= EXTRAS_MIN_BAR) return { indexWidth, nameWidth, bw, reset: true, extras: { active: extras.active, login: extras.login } };
+  }
+  // A stale row's " 2h ago" goes after its marker, and is the only sign there its
+  // numbers are old: while the two windows still fit beside it, keep room for it,
+  // giving up bars and the countdown first. Narrower than that, the pane cuts it.
+  for (const tail of extras?.stale ? [STALE_WIDTH, 0] : [0]) {
+    for (const reset of [true, false]) {
+      const room = cols - fixed - tail - 2 * cellWidthFor(0, reset);
+      const bw = Math.min(20, Math.floor(room / 2) - 1);
+      if (bw >= 4) return { indexWidth, nameWidth, bw, reset };
+      if (room >= 0) return { indexWidth, nameWidth, bw: 0, reset };
+    }
+  }
+  const room = cols - fixed - 2 * cellWidthFor(0, false);
+  if (nameWidth + room >= 4) return { indexWidth, nameWidth: nameWidth + Math.min(0, room), bw: 0, reset: false };
+  // Too narrow for two cells: "1 name 12/81%!" (the 5-hour, then the weekly percent).
+  return { indexWidth, nameWidth: Math.max(1, Math.min(nameWidth, cols - 14 - lead)), compact: true };
+}
+
+// The mark on the row of the profile mcc would start in your pane's folder. It
+// takes the row's leading space, so no column moves, and isn't cyan, the colour of the
+// default account's name, which may be the same row.
+const HERE_MARK = sgr("1;32")("►");
+
+// The details view (`d`): instead of the bars, what mcc's table has besides them, in
+// the order it's dropped last: when each account was last used, when its login runs
+// out, how old its numbers are, then when each window resets as a clock time. Each
+// row stays one line, so the panel's height doesn't change.
+const DETAILS = [["active", 11], ["login", 14], ["age", 10], ["clock", 28]];
+function detailColumns(cols, nameWidth, indexWidth = 1, tz) {
+  const fixed = 1 + indexWidth + 1 + 2; // indent, number and its space, marker
+  const shown = {};
+  let used = fixed + nameWidth;
+  for (const [key, w] of DETAILS) if (used + w <= cols) { shown[key] = true; used += w; } else break;
+  return { indexWidth, nameWidth: Math.max(1, Math.min(nameWidth, cols - fixed)), details: shown, tz };
+}
+
+function detailCells(p, d, now, tz) {
+  let out = extraCells(p, { active: d.active, login: d.login }, now);
+  if (d.age) {
+    const age = p.updatedAt ? since(p.updatedAt, now) : p.source === "live" ? "live" : "";
+    out += "  " + dim("upd ") + (isStale(p, now) ? yellow : dim)(padEnd(age || "—", 4));
+  }
+  if (d.clock && p.apiKey) {
+    // No window to reset: its spend instead, in the same 28 columns.
+    const pct = spendPercent(p);
+    out += "  " + dim("api ") + (pct == null ? dim : tone(Math.round(pct)))(padEnd(spendText(p, 22), 22));
+  } else if (d.clock) {
+    const [firstLabel, first] = firstWindow(p);
+    for (const [label, w] of [[firstLabel, first], ["wk", p.week]]) out += "  " + dim(label + " ") + dim(padEnd((w && clock(w.resetsAt, now, tz)) || "—", 9));
+  }
+  return out;
+}
+
+// An API-key profile's row after its name: in place of the two windows, as wide as
+// they are so the columns after it line up, its spend this month, with a bar of
+// the budget used when it has one.
+function spendCells(p, layout, now) {
+  const pct = spendPercent(p);
+  const color = pct == null ? (p.cost == null ? dim : (x) => x) : tone(Math.round(pct));
+  if (layout.compact) return " " + color(spendText(p, 10));
+  const span = 2 + 2 * cellWidthFor(layout.bw, layout.reset);
+  let out = dim("api ");
+  let room = span - 4;
+  // "api " is a column wider than "5h ", so the bar is a column shorter: it ends
+  // where the 5-hour bars above and below it end.
+  const bw = layout.bw - 1;
+  if (pct != null && bw >= 2) { out += bar(Math.round(pct), bw) + " "; room -= bw + 1; }
+  const text = spendText(p, room);
+  const extras = layout.extras ? extraCells(p, layout.extras, now) : "";
+  return `  ${out}${color(text)}${" ".repeat(Math.max(0, room - width(text)))}${extras}`;
+}
+
+// `here` is the name of the profile mcc would start in your pane's folder, if any.
+function row(p, layout, issue, now = Date.now(), here = null) {
   const name = padEnd(fit(p.name, layout.nameWidth), layout.nameWidth);
-  const marker = issue ? yellow(" ⚠") : p.loginWarning ? yellow(" ⚠") : "  ";
-  const label = p.isDefault ? accent(name) : name;
+  const marker = (issue && !p.apiKey) || p.loginWarning ? yellow(" ⚠") : "  ";
+  const number = dim(padStart(String(p.index ?? ""), layout.indexWidth ?? 1)) + " ";
+  const label = (here != null && p.name === here ? HERE_MARK : " ") + number + (p.isDefault ? accent(name) : name);
+  if (layout.details) return `${label}${detailCells(p, layout.details, now, layout.tz)}${marker}`;
+  if (p.apiKey) return `${label}${spendCells(p, layout, now)}${layout.compact ? "" : marker}`;
+  const [firstLabel, first] = firstWindow(p);
   if (layout.compact) {
     const pct = (w) => (w ? String(Math.round(w.percent)) : "—");
-    const worst = Math.max(p.five?.percent ?? 0, p.week?.percent ?? 0);
-    const text = p.status !== "ok" && !p.five && !p.week ? "✗" : `${pct(p.five)}/${pct(p.week)}%${flag(worst)}`;
-    return ` ${label} ${tone(worst)(text)}`;
+    const worst = Math.max(first?.percent ?? 0, p.week?.percent ?? 0);
+    const text = p.status !== "ok" && !first && !p.week ? "✗" : `${pct(first)}/${pct(p.week)}%${flag(worst)}`;
+    return `${label} ${tone(worst)(text)}`;
   }
-  if (p.status !== "ok" && !p.five && !p.week) {
+  const extras = layout.extras ? extraCells(p, layout.extras, now) : "";
+  if (p.status !== "ok" && !first && !p.week) {
     const span = 2 + 2 * cellWidthFor(layout.bw, layout.reset);
-    return ` ${label}  ${dim(padEnd(fit(reasonText(p.reason), span - 2), span - 2))}${marker}`;
+    // As wide as a row's two windows, so the columns after it line up.
+    return `${label}  ${dim(padEnd(fit(reasonText(p.reason), span - 2), span))}${extras}${marker}`;
   }
-  const stale = p.updatedAt && now - Date.parse(p.updatedAt) > STALE ? dim(` ${ago(p.updatedAt, now)}`) : "";
-  return ` ${label}  ${cell("5h", p.five, layout.bw, layout.reset, now)}  ${cell("wk", p.week, layout.bw, layout.reset, now)}${marker}${stale}`;
+  const stale = isStale(p, now) ? dim(` ${ago(p.updatedAt, now)}`) : "";
+  return `${label}  ${cell(firstLabel, first, layout.bw, layout.reset, now)}  ${cell("wk", p.week, layout.bw, layout.reset, now)}${extras}${marker}${stale}`;
 }
 
 // The highest percent of one window across accounts, for the collapsed header.
 const peak = (profiles, key) => profiles.reduce((m, p) => (p[key] ? Math.max(m ?? 0, Math.round(p[key].percent)) : m), null);
 
-// The machine's line: " cpu 12% · mem 28.0/32.0 GB · net ↓1.2 MB/s ↑40 KB/s". When
-// that doesn't fit it drops the network, then the memory totals, then cuts.
-function statsRow(cols, s = ui.stats) {
+// The machine's lines, each in the first form that fits, then cut. A pane as wide as
+// the speeds at their widest gets two lines. Storage:
+//   " cpu 12% · mem 28.0/32.0 GB · disk 822.0/926.4 GB 89%"
+//   " cpu 12% · mem 88% · disk 89%"   then without the disk.
+// Speeds:
+//   " net ↓1.2 MB/s ↑40 KB/s · io r 12.0 MB/s w 3.1 MB/s"
+//   " net ● · io ●"   then without io (only for rates past the widest below).
+// A narrower pane gets one line, with the two dots after the percents:
+//   " cpu 12% · mem 88% · disk 89% · net ● · io ●"
+//   then without the disk, then without io, then without the net dot.
+// The switch goes by the pane's width alone, not by how wide the rates are now, so
+// the panel doesn't gain and lose a row as the traffic changes.
+// The net dot blinks green online and is a red ○ offline; the io dot blinks green
+// while the disks read or write, and is dim when they're idle.
+// Each part is [key, value, colour, blinks].
+function statsParts(cols, s = ui.stats, blink = ui.blink) {
+  const plain = (x) => x;
   const pct = (v) => label(v, (x) => `${Math.round(x)}%`);
   const color = (p) => (p == null ? dim : tone(Math.round(p)));
   const mp = memPercent(s.mem);
   const cpu = ["cpu ", pct(s.cpu), color(s.cpu)];
   const memFull = ["mem ", label(s.mem, (m) => formatPair(m.used, m.total)), color(mp)];
   const memShort = ["mem ", pct(s.mem && mp), color(mp)];
-  const net = ["net ", label(s.net, (n) => `↓${formatRate(n.rx)} ↑${formatRate(n.tx)}`), s.net ? (x) => x : dim];
-  const choices = [[cpu, memFull, net], [cpu, memFull], [cpu, memShort]];
-  const parts = choices.find((c) => width(" " + c.map(([k, v]) => k + v).join(" · ")) <= cols) ?? choices.at(-1);
-  return clip(" " + parts.map(([k, v, c]) => dim(k) + c(v)).join(dim(" · ")), cols);
+  const dp = diskPercent(s.disk);
+  const diskFull = ["disk ", label(s.disk, (d) => `${formatPair(d.used, d.total)} ${Math.round(dp)}%`), color(dp)];
+  const diskShort = ["disk ", pct(s.disk && dp), color(dp)];
+  const net = ["net ", label(s.net, (n) => `↓${formatRate(n.rx)} ↑${formatRate(n.tx)}`), s.net ? plain : dim];
+  const link = ["net ", label(s.online, (on) => (on ? "●" : "○")), s.online ? (blink ? dim : green) : s.online === false ? red : dim, s.online === true];
+  const io = ["io ", label(s.io, (d) => `r ${formatRate(d.read)} w ${formatRate(d.write)}`), s.io ? plain : dim];
+  const busy = Boolean(s.io && s.io.read + s.io.write > 0);
+  const ioDot = ["io ", label(s.io, () => "●"), busy && !blink ? green : dim, busy];
+  const pick = (choices) => choices.find((c) => width(" " + c.map(([k, v]) => k + v).join(" · ")) <= cols) ?? choices.at(-1);
+  if (statsLines(cols) === 1) return [pick([[cpu, memShort, diskShort, link, ioDot], [cpu, memShort, link, ioDot], [cpu, memShort, link], [cpu, memShort]])];
+  return [
+    pick([[cpu, memFull, diskFull], [cpu, memShort, diskShort], [cpu, memShort]]),
+    pick([[net, io], [link, ioDot], [link]]),
+  ];
 }
+// The speeds line at its widest: four rates nine cells wide ("1023 KB/s", "99.9 GB/s").
+// A pane that wide shows any rate under 100 GB/s in full.
+const SPEEDS_WIDTH = width(" net ↓1023 KB/s ↑1023 KB/s · io r 1023 KB/s w 1023 KB/s");
+const statsLines = (cols) => (cols >= SPEEDS_WIDTH ? 2 : 1);
+function statsRows(cols, s = ui.stats, blink = ui.blink) {
+  return statsParts(cols, s, blink).map((parts) => clip(" " + parts.map(([k, v, c]) => dim(k) + c(v)).join(dim(" · ")), cols));
+}
+// Whether the lines show a dot that blinks, so only then are they redrawn for it.
+const dotBlinks = (cols, s = ui.stats) => !ui.collapsed && statsParts(cols, s).flat().some((m) => m[3] === true);
 
 // ── State ───────────────────────────────────────────────────────────────────
 
 const ui = {
   profiles: [],
   issues: {},        // name → live lookup failure (reason), from the last refresh
+  liveLogins: {},    // name → when its login ends, as the last refresh found it
   error: null,       // mcc missing, or its output unreadable
+  liveError: null,   // why the last refresh failed, until one succeeds
   loaded: false,
   refreshing: false,
+  flash: null,       // { ok, until }: how the last refresh went, shown on its button for a moment
   lastLive: null,
   collapsed: false,
+  details: false,    // the details view (d) instead of the bars
   top: 0,
   frame: 0,
   buttons: [],
   sized: null,       // the content rows the pane was last fitted to
-  stats: {},         // cpu, mem, net: a value, undefined until there is one, null when it can't be read
-  cpuBase: null,     // the last CPU times and byte counters, for the next percent and rate
+  stats: {},         // cpu, mem, disk, net, io, online: a value, undefined until there is one, null when it can't be read
+  blink: false,      // the dots' off half of their blink
+  cpuBase: null,     // the last CPU times and byte counters, for the next percent and rates
   netBase: null,
+  ioBase: null,
   sampling: false,
+  here: null,        // the profile mcc would start in your pane's folder, or null
 };
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 let mcc = null;
 
+// The cache read finds a login's end only in .credentials.json; a refresh also reads
+// the macOS Keychain, where Claude Code may keep it. Keep what the refresh found for
+// an account the cache knows nothing about, until it passes.
+function withLiveLogins(profiles, live = ui.liveLogins, now = Date.now()) {
+  for (const p of profiles) {
+    const at = live[p.name];
+    if (!p.loginExpiresAt && at && Date.parse(at) > now) p.loginExpiresAt = at;
+  }
+  return profiles;
+}
+
 async function load() {
-  if (!mcc) mcc = findMcc();
-  if (!mcc) { ui.error = "mcc not found: install it or set MCC_BIN"; ui.loaded = true; return draw(); }
-  const r = await run(mcc, ["usage", "--json-v2"], CACHE_TIMEOUT);
-  if (r.error) ui.error = r.error.killed ? "mcc usage timed out" : `can't run ${mcc}`;
+  // A local copy: a refresh that overlaps this read can reassign `mcc` meanwhile.
+  const bin = findMcc();
+  mcc = bin;
+  if (!bin) { ui.error = "mcc not found: install it or set MCC_BIN"; ui.loaded = true; return draw(); }
+  const r = await run(bin, ["usage", "--json-v2"], CACHE_TIMEOUT);
+  if (r.error) ui.error = r.error.killed ? "mcc usage timed out" : `can't run ${bin}`;
   else {
     try {
-      ui.profiles = parse(r.stdout);
+      ui.profiles = ordered(withLiveLogins(parse(r.stdout)));
       ui.error = null;
     } catch (e) { ui.error = firstError(r.stderr) || e.message; }
   }
   ui.loaded = true;
-  // Grow or shrink with the content (an account added, a notice shown), but only then:
-  // a height you set by hand stays until the content changes.
-  if (ui.sized != null && !ui.collapsed && wantedRows() !== ui.sized) resize();
+  await refit();
   draw();
+  // `mcc project set` can change the answer for the same folder.
+  if (hereDir) await lookHere();
+}
+
+// Grow or shrink with the content (an account added, a notice shown), but only then:
+// a height you set by hand stays until the content changes.
+// A pane made wider or narrower than SPEEDS_WIDTH changes the content too. True when it fit.
+async function refit() {
+  if (ui.sized == null || ui.collapsed || wantedRows() === ui.sized) return false;
+  await resize({ fill: true });
+  return true;
 }
 
 // Look every account up live. mcc saves what it finds to its cache, so reading the
@@ -487,23 +871,39 @@ async function load() {
 // it couldn't reach; those get a ⚠ and a line saying why.
 async function refresh() {
   if (ui.refreshing) return;
-  if (!mcc) mcc = findMcc();
-  if (!mcc) return load();
+  const bin = findMcc();
+  mcc = bin;
+  if (!bin) return load();
   ui.refreshing = true;
+  ui.flash = null;
   draw();
-  const r = await run(mcc, ["usage", "--all", "--json-v2"], LIVE_TIMEOUT);
+  const started = Date.now();
+  const r = await run(bin, ["usage", "--all", "--json-v2"], LIVE_TIMEOUT);
+  await sleep(Math.max(0, MIN_SPIN - (Date.now() - started)));
+  let ok = false;
   try {
-    if (r.error) throw new Error(r.error.killed ? "live lookup timed out" : `can't run ${mcc}`);
+    if (r.error) throw new Error(r.error.killed ? "live lookup timed out" : `can't run ${bin}`);
     const live = parse(r.stdout);
-    ui.issues = {};
-    for (const p of live) if (p.status !== "ok") ui.issues[p.name] = p.reason;
+    ui.issues = liveIssues(live);
+    ui.liveLogins = Object.fromEntries(live.filter((p) => p.loginExpiresAt).map((p) => [p.name, p.loginExpiresAt]));
     ui.lastLive = Date.now();
-    ui.error = null;
+    ui.liveError = null;
+    ok = true;
   } catch (e) {
-    ui.error = r.error ? e.message : firstError(r.stderr) || e.message;
+    // Kept apart from ui.error: the cache read in load() clears that one.
+    ui.liveError = r.error ? e.message : firstError(r.stderr) || e.message;
   }
   ui.refreshing = false;
+  ui.flash = { ok, until: Date.now() + FLASH };
+  setTimeout(draw, FLASH + 50);
   await load();
+}
+
+// The refresh button's text and color: spinning while it runs, then ✓ or ✗ for a moment.
+function refreshButton(now = Date.now()) {
+  if (ui.refreshing) return { text: `${SPIN[ui.frame % SPIN.length]} refreshing`, color: yellow };
+  if (ui.flash && now < ui.flash.until) return ui.flash.ok ? { text: "✓ updated", color: sgr("30;42") } : { text: "✗ failed", color: sgr("97;41") };
+  return { text: "↻ refresh", color: invert };
 }
 
 function saveCollapsed() {
@@ -512,10 +912,23 @@ function saveCollapsed() {
 
 // ── Pane height ─────────────────────────────────────────────────────────────
 
+// One look at Herdr's session: its snapshot, or null when Herdr doesn't answer.
+async function snapshot() {
+  const r = await run(HERDR, ["api", "snapshot"], HERDR_TIMEOUT);
+  if (r.error || r.code !== 0) return null;
+  try { return JSON.parse(r.stdout)?.result?.snapshot ?? null; } catch { return null; }
+}
+
+// The layout of the tab this pane is in, and this pane's rect in it.
+const myLayout = (snap) => snap?.layouts?.find((l) => (l.panes ?? []).some((p) => p.pane_id === SELF)) ?? null;
+const myRect = (layout) => layout?.panes?.find((p) => p.pane_id === SELF)?.rect ?? null;
+// Which panes a tab holds: when that changes, Herdr evens out its splits.
+const panesOf = (layout) => (layout?.panes ?? []).map((p) => p.pane_id).sort().join(" ");
+
 // The split this pane is the bottom child of: the smallest top/bottom split that
 // holds the pane and ends where it ends.
 function parentSplit(layout, rect) {
-  return layout.splits
+  return (layout.splits ?? [])
     .filter((s) => s.direction === "down" && s.rect.x <= rect.x && s.rect.x + s.rect.width >= rect.x + rect.width &&
       s.rect.y < rect.y && s.rect.y + s.rect.height === rect.y + rect.height)
     .sort((a, b) => a.rect.height - b.rect.height)[0] ?? null;
@@ -529,82 +942,233 @@ function resizeStep(have, want, span) {
   return { direction: delta > 0 ? "down" : "up", amount: Math.min(1, Math.abs(delta) / span) };
 }
 
-// The rows the panel's content wants: header only when collapsed (Herdr keeps a
+// The rows the panel's content wants: the header only when collapsed (Herdr keeps a
 // pane at least a tenth of its split, so a few rows still show), else everything:
-// header, stats line, rule, rows, notices and footer.
-function wantedRows() {
+// header, the stats lines (two, or one in a narrow pane), rule, rows, notices and footer.
+function wantedRows(cols = process.stdout.columns || 60) {
   if (ui.collapsed) return 1;
-  return 3 + Math.max(1, ui.profiles.length) + noticeLines().length + 1;
+  return 2 + statsLines(cols) + Math.max(1, ui.profiles.length) + noticeLines().length + 1;
 }
 
-function snapshotRect() {
-  const snap = JSON.parse(execFileSync(HERDR, ["api", "snapshot"], { encoding: "utf8" })).result.snapshot;
-  for (const layout of snap.layouts) {
-    const pane = layout.panes.find((p) => p.pane_id === SELF);
-    if (pane) return { layout, rect: pane.rect };
-  }
-  return null;
-}
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// The rows the pane's border and title take: its height in Herdr's layout less the
+// rows its terminal has. Measured at the start of each fit, before it moves anything,
+// because the terminal size seen here lags behind Herdr's layout until SIGWINCH is handled.
+let chrome = 0;
+const rowsIn = (rect) => Math.max(0, rect.height - chrome);
+
+let panes = null;
+
+// The rows the last fit left the panel at. A fit can end short of its content: at
+// MAX_SHARE or GROW_SHARE of the split, or where Herdr clamps the divider. Its own
+// move must not read as a drag that wants another fit.
+let fitted = null;
+
+// The wanted rows and pane set at which a snap back found the split too small for
+// every account. It took GROW_SHARE then; later drags keep their place, so the pane
+// above can be had back, until the accounts or the panes change.
+let full = null;
+const fullKey = () => `${wantedRows()}|${panes}`;
+
+// Whether a panel `rows` high should be fit again after a drag: only when it's
+// shorter than the `want` rows its content needs, and not where the last fit left
+// it. A collapsed panel wants one row, so it never is.
+const needsFit = (rows, want, last) => rows > 0 && rows < want && rows !== last;
 
 // Fit the pane to its content by moving the divider above it. A pane that isn't the
 // bottom of a top/bottom split (alone in its tab, say) is left as it is.
-function resize() {
+// `grow` only ever moves the divider up, and may take up to GROW_SHARE of the split
+// rather than MAX_SHARE: after a drag, every account should show, and a drag that
+// left the panel taller than that keeps its height. `fill`, for new content, moves
+// the divider either way and takes up to GROW_SHARE when that holds every row, else
+// MAX_SHARE: it never leaves the panel short of rows the split could show.
+let fitting = false;
+// A fit asked for while one runs (a double press of c, new content mid-fit) isn't
+// dropped: it runs once that one ends. Asked for more than once, it fills if any
+// asked to, and only grows if each asked to, since a grow can't shrink the panel.
+let pending = null;
+async function resize({ grow = false, fill = false } = {}) {
   ui.sized = wantedRows();
   if (!SELF) return;
+  if (fitting) {
+    pending = pending ? { grow: pending.grow && grow, fill: pending.fill || fill } : { grow, fill };
+    return;
+  }
+  fitting = true;
   try {
-    let chrome = null;
-    for (let i = 0; i < 3; i++) {
-      const found = snapshotRect();
-      if (!found) return;
-      const split = parentSplit(found.layout, found.rect);
-      if (!split) return;
-      // The pane's border and title: measured once, before the first resize, because the
-      // terminal size seen here lags behind Herdr's layout until SIGWINCH is handled.
-      if (chrome == null) chrome = Math.max(0, found.rect.height - (process.stdout.rows || found.rect.height));
-      const want = Math.min(wantedRows() + chrome, Math.floor(split.rect.height * MAX_SHARE));
-      const step = resizeStep(found.rect.height, want, split.rect.height);
-      if (!step) return;
-      execFileSync(HERDR, ["pane", "resize", "--pane", SELF, "--direction", step.direction, "--amount", step.amount.toFixed(4)], { stdio: "ignore" });
-      const after = snapshotRect();
-      // Herdr clamps a split's ratio; stop once the divider no longer moves.
-      if (!after || after.rect.height === found.rect.height) return;
-    }
-  } catch {}
+    for (let next = { grow, fill }; next; next = pending, pending = null) await fitOnce(next);
+  } finally {
+    pending = null;
+    fitting = false;
+  }
 }
 
-function toggleCollapsed() {
+async function fitOnce({ grow, fill }) {
+  try {
+    let measured = false;
+    for (let i = 0; i < 3; i++) {
+      const layout = myLayout(await snapshot());
+      if (layout) panes = panesOf(layout);
+      const rect = myRect(layout);
+      const split = rect && parentSplit(layout, rect);
+      if (!split) return;
+      if (!measured) { chrome = Math.max(0, rect.height - (process.stdout.rows || rect.height)); measured = true; }
+      const want = wantedRows();
+      const rows = rowsIn(rect);
+      fitted = rows;
+      if (rows === want) return;
+      const fits = want + chrome <= Math.floor(split.rect.height * GROW_SHARE);
+      if (grow && !fits) full = fullKey();
+      const cap = grow || (fill && fits) ? GROW_SHARE : MAX_SHARE;
+      const height = Math.min(want + chrome, Math.floor(split.rect.height * cap));
+      if (grow && height <= rect.height) return;
+      const step = resizeStep(rect.height, height, split.rect.height);
+      if (!step) return;
+      const r = await run(HERDR, ["pane", "resize", "--pane", SELF, "--direction", step.direction, "--amount", step.amount.toFixed(4)], HERDR_TIMEOUT);
+      if (r.error || r.code !== 0) return;
+      const after = myRect(myLayout(await snapshot()));
+      if (!after) return;
+      fitted = rowsIn(after);
+      // Herdr clamps a split's ratio; stop once the divider no longer moves.
+      if (after.height === rect.height || after.height === height) return;
+    }
+  } catch {
+    // A snapshot of an unexpected shape: leave the pane as it is.
+  } finally {
+    // A snap back that Herdr stopped short of every account, where it clamps the
+    // divider, found the split too small too: later drags keep their place.
+    if (grow && fitted != null && fitted < wantedRows()) full = fullKey();
+  }
+}
+
+// A pane added to or closed in the tab makes Herdr even out its splits, which can
+// leave the panel far from its rows: fit it again then. A divider you drag keeps its
+// place, unless that leaves the panel too short for its accounts: then it snaps back
+// to fit them, up to GROW_SHARE of the split, once if the split can't hold them all.
+// Herdr can't stop a drag midway, so the panel moves the divider back once the drag
+// settles. True when it fit the panel.
+async function settleResize() {
+  if (fitting || !SELF) return false;
+  const layout = myLayout(await snapshot());
+  const rect = myRect(layout);
+  if (!rect || panes == null) return false;
+  if (panesOf(layout) !== panes) await resize();
+  else if (full !== fullKey() && needsFit(rowsIn(rect), wantedRows(), fitted)) await resize({ grow: true });
+  else return false;
+  return true;
+}
+
+let settle = null;
+function onResize() {
+  draw();
+  clearTimeout(settle);
+  // A drag that ends while a fit runs waits for it, so it isn't missed.
+  settle = setTimeout(async function again() {
+    if (fitting) settle = setTimeout(again, 500);
+    else if ((await settleResize()) || (await refit())) draw();
+  }, 500);
+}
+
+// ── Where you work ──────────────────────────────────────────────────────────
+// Which profile mcc would start in the folder of the pane you work in.
+
+let target = null;    // the pane followed
+let hereDir = null;   // its folder, as last read
+let locating = false;
+let lookups = 0;      // numbers each `mcc here`, so only the newest answer is shown
+
+// The folder of the focused pane of the panel's tab; while the panel itself has
+// focus, the last one. The folder of the program in the foreground when Herdr knows
+// it, else the shell's. Null when the tab has no pane to follow, undefined when
+// Herdr didn't answer, so a missed read doesn't clear the mark.
+async function locate() {
+  const snap = await snapshot();
+  const layout = myLayout(snap);
+  if (!layout) return undefined;
+  const ids = layout.panes.map((p) => p.pane_id);
+  const focused = layout.focused_pane_id;
+  if (focused && focused !== SELF && ids.includes(focused)) target = focused;
+  if (!target || !ids.includes(target)) return null;
+  const pane = (snap.panes ?? []).find((p) => p.pane_id === target);
+  if (!pane) return undefined;
+  return pane.foreground_cwd || pane.cwd || null;
+}
+
+// Ask mcc again about the folder: no mark when mcc isn't found, fails, times out, or
+// names no project default. None of it touches the usage rows or their errors.
+async function lookHere(dir = hereDir) {
+  const n = ++lookups;
+  const name = dir && mcc ? readout(await run(mcc, ["here"], HERE_TIMEOUT, dir), parseHere) : null;
+  // A newer lookup started meanwhile, for another folder or a newer answer: this one is stale.
+  if (n !== lookups) return;
+  if (name !== ui.here) { ui.here = name; draw(); }
+}
+
+// One look at where you work: asks mcc only when the folder changed.
+async function follow() {
+  if (!SELF || !mcc || locating) return;
+  locating = true;
+  let dir;
+  try { dir = await locate(); } finally { locating = false; }
+  if (dir === undefined || dir === hereDir) return;
+  hereDir = dir;
+  await lookHere(dir);
+}
+
+// The details view changes what each row says, not how many there are: no refit.
+function toggleDetails() {
+  ui.details = !ui.details;
+  draw();
+}
+
+async function toggleCollapsed() {
   ui.collapsed = !ui.collapsed;
   ui.top = 0;
   saveCollapsed();
   resetStats();
-  resize();
   draw();
   sampleStats();
+  await resize();
+  draw();
 }
 
 // ── Draw ────────────────────────────────────────────────────────────────────
 
 // Lines under the table: why an account couldn't be read, and what to run.
-function noticeLines() {
+function noticeLines(now = Date.now()) {
   const out = [];
   if (ui.error) out.push({ text: ui.error, color: red });
+  if (ui.liveError) out.push({ text: `refresh failed: ${ui.liveError}`, color: red });
   for (const p of ui.profiles) {
-    const reason = ui.issues[p.name] ?? (p.status !== "ok" ? p.reason : null);
+    const reason = p.apiKey ? null : ui.issues[p.name] ?? (hasIssue(p) ? p.reason : null);
     if (reason) out.push({ text: `${p.name}: ${reasonText(reason)}${NEEDS_LOGIN.has(reason) ? ` · ${loginCommand(p)}` : ""}`, color: yellow });
-    else if (p.loginWarning) out.push({ text: `${p.name}: login ends ${until(p.loginExpiresAt) ? `in ${until(p.loginExpiresAt)}` : "soon"} · ${loginCommand(p)}`, color: yellow });
+    else if (p.loginWarning) out.push({ text: `${p.name}: ${loginEnds(p.loginExpiresAt, now)} · ${loginCommand(p)}`, color: yellow });
+    // As mcc does, only a balance above zero.
+    if (p.overage > 0) out.push({ text: `${p.name}: overage balance ${dollars(p.overage)}`, color: dim });
   }
   return out;
 }
+
+// Collapsed, the panel has no footer, so the title line names its keys, in
+// words while the summary still fits beside them, else by the glyph of what each
+// presses (c▸ expands, r↻ refreshes, q✕ closes): the summary gives way to them.
+const COLLAPSED_KEYS = ["c expand · r refresh · q close", "c▸ r↻ q✕"];
 
 function header(cols) {
   ui.buttons = [];
   const now = Date.now();
   const caret = ui.collapsed ? "▸" : "▾";
-  const refreshLabel = ui.refreshing ? ` ${SPIN[ui.frame % SPIN.length]} refreshing ` : " ↻ refresh ";
+  const { text: refreshText, color: refreshColor } = refreshButton(now);
+  let refreshLabel = ` ${refreshText} `;
   const title = ` ${caret} mcc usage`;
-  const room = cols - width(title) - width(refreshLabel) - 2;
-  let info = "";
+  // The info text's room: a space after the title, one plain space before the button
+  // so its highlight never touches the text, and the last column left free.
+  const room = cols - width(title) - width(refreshLabel) - 3;
+  let info = "", keys = "", infoRoom = room;
   if (ui.collapsed) {
+    // Collapsed, the title line carries the peaks and the machine's CPU and memory,
+    // and its network when there's room.
     const s = ui.stats, parts = [];
     if (ui.profiles.length) {
       const f = peak(ui.profiles, "five"), w = peak(ui.profiles, "week");
@@ -613,35 +1177,61 @@ function header(cols) {
     const pct = (v) => label(v, (x) => `${Math.round(x)}%`);
     parts.push(`cpu ${pct(s.cpu)}`, `mem ${pct(s.mem && memPercent(s.mem))}`);
     info = parts.join(" · ");
+    const [words, glyphs] = COLLAPSED_KEYS;
+    keys = width(info) + 2 + width(words) <= room ? words : width(glyphs) <= room ? glyphs : "";
+    if (keys) infoRoom -= width(keys) + 2;
     const net = `${info} · net ${label(s.net, (n) => `↓${shortBytes(n.rx)} ↑${shortBytes(n.tx)}`)}`;
-    if (width(net) <= room) info = net;
+    if (width(net) <= infoRoom) info = net;
   } else {
     const times = ui.profiles.map((p) => p.updatedAt).filter(Boolean).map(Date.parse).filter(Number.isFinite);
     if (ui.lastLive && now - ui.lastLive < 60000) info = "updated just now";
     else if (times.length) info = `updated ${ago(new Date(Math.max(...times)).toISOString(), now)}`;
   }
-  const infoText = room > 6 ? fit(info, room) : "";
-  const gap = Math.max(1, cols - width(title) - width(infoText) - width(refreshLabel) - 1);
+  const infoText = [infoRoom > 6 ? fit(info, infoRoom) : "", keys].filter(Boolean).join("  ");
+  // A roomier button when the line has the space for it.
+  if (room - width(infoText) >= 2) refreshLabel = `  ${refreshText}  `;
+  const sep = infoText ? " " : "";
+  const gap = Math.max(1, cols - width(title) - width(infoText) - sep.length - width(refreshLabel) - 1);
   ui.buttons.push({ row: 0, from: 0, to: width(title) + 1, action: toggleCollapsed });
-  const at = width(title) + gap + width(infoText);
-  ui.buttons.push({ row: 0, from: at, to: at + width(refreshLabel) + 1, action: refresh });
-  return bold(title) + " ".repeat(Math.max(0, gap - 1)) + " " + dim(infoText) + (ui.refreshing ? yellow(refreshLabel) : invert(refreshLabel));
+  // Expanded, the button, the "updated …" text before it and the rest of the row all
+  // refresh: a one-row button is an easy target to miss. Collapsed, it starts at the
+  // label, so a click on the summary expands the panel instead.
+  const at = width(title) + gap + width(infoText) + sep.length;
+  const from = ui.collapsed ? at : Math.max(width(title) + 2, at - width(infoText) - sep.length - 2);
+  ui.buttons.push({ row: 0, from, to: Math.max(cols, at + width(refreshLabel)), action: refresh });
+  return bold(title) + " ".repeat(gap) + dim(infoText) + sep + refreshColor(refreshLabel);
+}
+
+const FOOTER = [{ text: " r refresh", action: () => refresh() }, { text: "c collapse", action: () => toggleCollapsed() }, { text: "q close", action: () => quit() }, { text: "d details", action: () => toggleDetails() }];
+// `d details` comes last, so a narrow pane cuts it rather than `q close`.
+
+// The footer's hints as buttons on `row`; a collapsed panel has no footer.
+function footerButtons(row, collapsed = ui.collapsed) {
+  if (collapsed) return [];
+  const out = [];
+  let x = 0;
+  for (const f of FOOTER) {
+    out.push({ row, from: x, to: x + width(f.text) + 1, action: f.action });
+    x += width(f.text) + width(" · ");
+  }
+  return out;
 }
 
 function draw() {
   const cols = process.stdout.columns || 60, rows = process.stdout.rows || 10;
   const now = Date.now();
   const out = [header(cols)];
-  const notices = noticeLines();
-  const footer = ui.collapsed ? [] : [dim(fit(" r refresh · c collapse · q close", cols))];
-  if (!ui.collapsed) out.push(statsRow(cols), dim("─".repeat(cols)));
+  const notices = noticeLines(now);
+  const footer = ui.collapsed ? [] : [dim(fit(FOOTER.map((f) => f.text).join(" · "), cols))];
+  if (!ui.collapsed) out.push(...statsRows(cols), dim("─".repeat(cols)));
 
   const nameWidth = Math.min(16, Math.max(4, ...ui.profiles.map((p) => width(p.name))));
-  const layout = columns(cols, nameWidth);
+  const indexWidth = String(ui.profiles.length).length;
+  const layout = ui.details ? detailColumns(cols, nameWidth, indexWidth) : columns(cols, nameWidth, indexWidth, extrasFor(ui.profiles, now));
   const body = [];
   if (!ui.loaded) body.push(dim(" Loading…"));
   else if (!ui.profiles.length && !ui.error) body.push(dim(" No mcc profiles"));
-  for (const p of ui.profiles) body.push(row(p, layout, ui.issues[p.name], now));
+  for (const p of ui.profiles) body.push(row(p, layout, ui.issues[p.name], now, ui.here));
   if (!ui.collapsed) for (const n of notices) body.push(" " + n.color(fit(n.text, cols - 2)));
   else if (ui.error) body.unshift(" " + red(fit(ui.error, cols - 2)));
 
@@ -650,6 +1240,8 @@ function draw() {
   out.push(...body.slice(ui.top, ui.top + height));
   while (out.length < rows - footer.length) out.push("");
   out.push(...footer);
+  // The footer's hints are buttons too.
+  if (out.length <= rows) ui.buttons.push(...footerButtons(out.length - 1));
 
   let frame = `${ESC}?2026h`;
   out.slice(0, rows).forEach((l, i) => { frame += `${ESC}${i + 1};1H${clip(l, cols)}${ESC}0m${ESC}K`; });
@@ -658,6 +1250,8 @@ function draw() {
 
 // ── Input ───────────────────────────────────────────────────────────────────
 
+// This pane's file under the plugin's state dir, which toggle.js reads to find the
+// panel of a tab: Herdr's pane list doesn't say which plugin owns a pane.
 let registry = null;
 
 function quit() {
@@ -686,6 +1280,7 @@ function onInput(data) {
     if (k === "q" || k === "\x03") return quit();
     if (k === "r") refresh();
     else if (k === "c" || k === " " || k === "\r" || k === "\n") toggleCollapsed();
+    else if (k === "d" && !ui.collapsed) toggleDetails();
     else if (k === "\x1b[A" || k === "\x1bOA" || k === "k") { ui.top -= 1; draw(); }
     else if (k === "\x1b[B" || k === "\x1bOB" || k === "j") { ui.top += 1; draw(); }
   }
@@ -705,7 +1300,7 @@ function main() {
   process.stdout.write(`${ESC}?1049h${ESC}?25l${ESC}?1000h${ESC}?1006h${ESC}2J`);
   if (process.stdin.isTTY) process.stdin.setRawMode(true);
   process.stdin.on("data", onInput);
-  process.stdout.on("resize", draw);
+  process.stdout.on("resize", onResize);
   for (const sig of ["SIGTERM", "SIGHUP", "SIGINT"]) process.on(sig, quit);
   // Keep a crash on screen: the pane closes as soon as the process exits.
   process.on("uncaughtException", (e) => {
@@ -719,15 +1314,26 @@ function main() {
   setInterval(() => { if (!ui.refreshing) load(); }, POLL);
   // Sampled while collapsed too: the title line shows CPU and memory then.
   setInterval(sampleStats, STATS);
+  // The dots blink once a second; nothing redraws for them when none is shown.
+  setInterval(() => { if (dotBlinks(process.stdout.columns || 60)) { ui.blink = !ui.blink; draw(); } }, BLINK);
+
+  // Herdr's focus can move with no key in this pane, so the panel looks.
+  setInterval(follow, LOCATE);
 
   draw();
   sampleStats();
   load().then(resize).then(draw);
+  // After load() has looked for mcc, which it does before its first await.
+  follow();
 }
 
 if (require.main === module) main();
 else module.exports = {
-  width, fit, clip, until, ago, flag, parse, firstError, columns, row, cell, cellWidthFor, peak, parentSplit, resizeStep, reasonText, findMcc, noticeLines, wantedRows, ui,
-  parseProcStat, cpuPercent, parseMeminfo, parseVmStat, parseNetDev, parseNetstat, rate, step, formatBytes, formatRate, shortBytes, formatPair, memPercent, readout, label,
-  cpuTimes, readStats, applyStats, resetStats, statsRow, header,
+  width, fit, clip, until, since, clock, ago, detailColumns, toggleDetails, flag, parse, ordered, loginCommand, liveIssues, spendTexts, extrasFor, extrasWidth, withLiveLogins, firstError, columns, row, cell, cellWidthFor, peak, parentSplit, resizeStep, reasonText, findMcc, noticeLines, wantedRows, ui, draw,
+  // The panel's height after a drag: fit it, when a drag settles, and a reset for tests.
+  needsFit, resize, settleResize, refit, resetFit: () => { panes = null; fitted = null; full = null; fitting = false; pending = null; chrome = 0; },
+  // Where you work: the mark's source, one look, the cache read that asks again, and a reset for tests.
+  parseHere, follow, load, refresh, resetHere: () => { target = null; hereDir = null; locating = false; lookups++; ui.here = null; mcc = null; },
+  parseProcStat, cpuPercent, parseMeminfo, parseVmStat, parseNetDev, parseNetstat, parseDiskstats, parseIoreg, rate, step, formatBytes, formatRate, shortBytes, formatPair, memPercent, diskPercent, parseStatfs, readDisk, readout, label,
+  cpuTimes, readStats, applyStats, resetStats, statsRows, statsParts, dotBlinks, isOnline, readOnline, header, refreshButton, footerButtons,
 };
