@@ -7,8 +7,12 @@ export const STALE = 3600000;
 
 const clean = (text) => String(text ?? "").replace(/[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028\u2029\ufeff]+/g, " ").trim();
 const usageWindow = (w) => (w && typeof w.percent === "number" ? { percent: w.percent, resetsAt: w.resets_at ?? null } : null);
+const usd = (v) => (Number.isFinite(v) ? v : null);
 
-// `mcc usage --json-v2` → one row per profile.
+// `mcc usage --json-v2` → one row per profile. Devin (`provider: "devin"`) has a
+// daily window instead of a 5-hour one, and an overage balance. An API-key profile
+// (`auth: "api_key"`) has no window at all, but its estimated spend this month on
+// this machine and the budget set for it; each is left out when unknown.
 export function parse(stdout) {
   const doc = JSON.parse(stdout);
   if (doc?.schema !== 2 || !Array.isArray(doc.profiles)) throw new Error(`unexpected mcc output (schema ${doc?.schema ?? "?"}); update mcc`);
@@ -22,7 +26,46 @@ export function parse(stdout) {
     updatedAt: p.usage?.updated_at ?? null,
     loginWarning: Boolean(p.login_warning),
     loginExpiresAt: p.login_expires_at ?? null,
+    provider: p.provider === "devin" ? "devin" : "claude",
+    day: usageWindow(p.usage?.daily),
+    overage: usd(p.usage?.overage_usd),
+    apiKey: p.auth === "api_key",
+    cost: usd(p.usage?.est_cost_usd),
+    budget: usd(p.usage?.budget_usd),
   }));
+}
+
+// The order `mcc usage` shows by default: accounts with a weekly window by their
+// weekly use, least first; then those without one; then API-key profiles. Ties keep
+// mcc's order.
+export function ordered(profiles) {
+  const rank = (p) => (p.apiKey ? 2 : p.week ? 0 : 1);
+  return profiles
+    .map((p, i) => [p, i])
+    .sort(([a, i], [b, j]) => rank(a) - rank(b) || (rank(a) === 0 ? a.week.percent - b.week.percent : 0) || i - j)
+    .map(([p]) => p);
+}
+
+// The window a row shows first: the 5-hour one, or Devin's daily one.
+export const firstWindow = (p) => (p.provider === "devin" ? ["1d", p.day] : ["5h", p.five]);
+
+// An API-key profile has no Claude login: mcc gives it the status a profile without
+// one has only so older readers still understand it. Nothing is wrong with it.
+export const hasIssue = (p) => !p.apiKey && p.status !== "ok";
+// What a refresh found wrong, by account name.
+export const liveIssues = (live) => Object.fromEntries(live.filter(hasIssue).map((p) => [p.name, p.reason]));
+
+export const dollars = (v) => `$${v.toFixed(2)}`;
+// An API-key profile's spend against its budget, in percent, when it has both.
+export const spendPercent = (p) => (p.cost != null && p.budget > 0 ? (p.cost / p.budget) * 100 : null);
+// Its spend, short: $4.60 of $50.00 (9%!), $4.60, or "no cost yet".
+export function spendText(p) {
+  if (p.reason === "disabled") return reasonText(p.reason);
+  if (p.cost == null) return "no cost yet";
+  const pct = spendPercent(p);
+  if (pct == null) return dollars(p.cost);
+  const r = Math.round(pct);
+  return `${dollars(p.cost)} of ${dollars(p.budget)} (${r}%${flag(r)})`;
 }
 
 // The first line of mcc's stderr that isn't its --all risk notice.
@@ -34,7 +77,8 @@ const REASONS = {
 };
 const NEEDS_LOGIN = new Set(["not_logged_in", "token_expired", "unauthorized"]);
 export const reasonText = (r) => REASONS[r] ?? (r ? String(r).replace(/_/g, " ") : "unavailable");
-export const loginCommand = (p) => `mcc login ${p.isDefault ? "default" : p.name}`;
+// Devin keeps its own login, which mcc never touches: its CLI signs in again.
+export const loginCommand = (p) => (p.provider === "devin" ? "devin auth login" : `mcc login ${p.isDefault ? "default" : p.name}`);
 
 // Time until `iso`: 42m, 3h05, 5d3h.
 export function until(iso, now = Date.now()) {
@@ -71,23 +115,28 @@ export function staleAge(p, now = Date.now()) {
   return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d`;
 }
 
-// The account can't be read at all: no numbers to show, only why.
-export const unreadable = (p) => p.status !== "ok" && !p.five && !p.week;
+// The account can't be read at all: no numbers to show, only why. An API-key
+// profile always has its spend to show.
+export const unreadable = (p) => !p.apiKey && p.status !== "ok" && !firstWindow(p)[1] && !p.week;
 
-// The account gets a ⚠: the last live refresh failed for it, it can't be read, or its login ends soon.
-export const hasProblem = (p, issue) => Boolean(issue) || p.status !== "ok" || Boolean(p.loginWarning);
+// The account gets a ⚠: the last live refresh failed for it, it can't be read, or its
+// login ends soon. Never an API-key profile for a missing login: it has none.
+export const hasProblem = (p, issue) => (!p.apiKey && (Boolean(issue) || p.status !== "ok")) || Boolean(p.loginWarning);
 
 // Lines under the rows: why an account couldn't be read, and what to run.
 // `issues` holds the reasons the last live refresh gave, by account name.
 export function notices(profiles, issues = {}, now = Date.now()) {
   const out = [];
   for (const p of profiles) {
-    const reason = issues[p.name] ?? (p.status !== "ok" ? p.reason : null);
+    const reason = p.apiKey ? null : issues[p.name] ?? (hasIssue(p) ? p.reason : null);
     if (reason) out.push({ name: p.name, text: `${p.name}: ${reasonText(reason)}${NEEDS_LOGIN.has(reason) ? ` · ${loginCommand(p)}` : ""}` });
     else if (p.loginWarning) {
       const left = until(p.loginExpiresAt, now);
-      out.push({ name: p.name, text: `${p.name}: login ends ${left ? `in ${left}` : "soon"} · ${loginCommand(p)}` });
+      const ends = left === "now" ? "login ended" : left ? `login ends in ${left}` : "login ends soon";
+      out.push({ name: p.name, text: `${p.name}: ${ends} · ${loginCommand(p)}` });
     }
+    // As mcc does, only a balance above zero.
+    if (p.overage > 0) out.push({ name: p.name, text: `${p.name}: overage balance ${dollars(p.overage)}` });
   }
   return out;
 }
@@ -99,11 +148,12 @@ export function details(p, issue, now = Date.now()) {
     const pct = Math.round(w.percent), left = until(w.resetsAt, now);
     return `${label}: ${pct}%${flag(pct)}${left ? `, resets in ${left}` : ""}`;
   };
-  const lines = [`${p.name}${p.isDefault ? " (default)" : ""}`];
-  if (unreadable(p)) lines.push(reasonText(issue ?? p.reason));
-  else lines.push(part("5 hours", p.five), part("Week", p.week));
+  const lines = [`${p.name}${p.isDefault ? " (default)" : p.apiKey ? " (API key)" : ""}`];
+  if (p.apiKey) lines.push(p.cost == null ? spendText(p) : `Est. ${dollars(p.cost)} this month${p.budget != null ? ` of ${dollars(p.budget)} budget` : ""}`);
+  else if (unreadable(p)) lines.push(reasonText(issue ?? p.reason));
+  else lines.push(part(p.provider === "devin" ? "Day" : "5 hours", firstWindow(p)[1]), part("Week", p.week));
   if (p.updatedAt) lines.push(`Updated ${ago(p.updatedAt, now)}`);
-  if (issue && !unreadable(p)) lines.push(`Last refresh: ${reasonText(issue)}`);
+  if (issue && !unreadable(p) && !p.apiKey) lines.push(`Last refresh: ${reasonText(issue)}`);
   return lines.join("\n");
 }
 

@@ -31,6 +31,57 @@ test("parse reads mcc's schema 2 and rejects anything else", async () => {
   assert.throws(() => parse(JSON.stringify({ schema: 1, profiles: [] })), /update mcc/);
 });
 
+test("API-key profiles: their spend, no ⚠ and no mcc login, and last in the order", async () => {
+  const { parse, ordered, hasProblem, notices, unreadable, spendText, spendPercent, liveIssues, details } = await usage();
+  const rows = parse(doc([
+    profile("api", { status: "unavailable", reason: "no_data", est_cost_usd: 48.5, budget_usd: 50 }, { auth: "api_key" }),
+    profile("fresh", { status: "unavailable", reason: "not_logged_in" }, { auth: "api_key" }),
+    profile("default", ok(41, 24)),
+  ]));
+  const [api, fresh] = rows;
+  assert.equal(api.apiKey, true);
+  assert.equal(api.cost, 48.5);
+  assert.equal(api.budget, 50);
+  assert.equal(spendPercent(api), 97);
+  assert.equal(spendText(api), "$48.50 of $50.00 (97%!!)");
+  assert.equal(spendText(fresh), "no cost yet");
+  assert.equal(spendText({ ...api, budget: null }), "$48.50");
+  assert.equal(hasProblem(api, "not_logged_in"), false, "a refresh's reason is no problem for it");
+  assert.equal(unreadable(fresh), false, "it always has its spend to show");
+  assert.deepEqual(notices(rows, { api: "not_logged_in" }, NOW), []);
+  assert.deepEqual(liveIssues(rows), {});
+  assert.match(details(api, null, NOW), /\(API key\)\nEst\. \$48\.50 this month of \$50\.00 budget/);
+  assert.deepEqual(ordered(rows).map((p) => p.name), ["default", "api", "fresh"]);
+});
+
+test("Devin: its daily window first, its own login command, and an overage balance above zero", async () => {
+  const { parse, firstWindow, notices, unreadable, details, loginCommand } = await usage();
+  const [devin] = parse(doc([profile("devin", { status: "ok", daily: { percent: 30, resets_at: "2026-11-06T08:00:00Z" }, weekly: { percent: 54, resets_at: null }, overage_usd: 3.5 }, { provider: "devin" })]));
+  assert.deepEqual(firstWindow(devin), ["1d", { percent: 30, resetsAt: "2026-11-06T08:00:00Z" }]);
+  assert.equal(unreadable(devin), false);
+  assert.equal(loginCommand(devin), "devin auth login");
+  assert.deepEqual(notices([devin], {}, NOW).map((n) => n.text), ["devin: overage balance $3.50"]);
+  assert.deepEqual(notices([{ ...devin, overage: 0 }], {}, NOW), []);
+  assert.match(details(devin, null, NOW), /Day: 30%, resets in 10h00/);
+  const expired = { ...devin, status: "unavailable", reason: "token_expired" };
+  assert.match(notices([expired], {}, NOW)[0].text, /login expired · devin auth login$/);
+});
+
+test("a login past its end reads as ended, not as ending in now", async () => {
+  const { parse, notices } = await usage();
+  const rows = parse(doc([profile("work", ok(1, 2), { login_warning: true, login_expires_at: "2026-11-05T21:00:00Z" })]));
+  assert.deepEqual(notices(rows, {}, NOW).map((n) => n.text), ["work: login ended · mcc login work"]);
+});
+
+test("ordered: by weekly use, least first, those without a weekly window after, ties in mcc's order", async () => {
+  const { parse, ordered } = await usage();
+  const rows = parse(doc([
+    profile("high", ok(1, 90)), profile("none", { status: "unavailable", reason: "no_data" }),
+    profile("low", ok(50, 10)), profile("tie", ok(2, 10)),
+  ]));
+  assert.deepEqual(ordered(rows).map((p) => p.name), ["low", "tie", "high", "none"]);
+});
+
 test("times, flags and staleness", async () => {
   const { until, ago, flag, level, isStale } = await usage();
   assert.equal(until("2026-11-05T22:42:00Z", NOW), "42m");
