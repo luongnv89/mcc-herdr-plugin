@@ -476,6 +476,13 @@ test("collapsed, the title line adds CPU and memory, and the network when there'
       const text = strip(p.header(cols));
       assert.ok(p.width(text) <= cols, `${name} at ${cols} cols: "${text}" is ${p.width(text)} wide`);
     }
+    // Under 24 columns the title and ↻ alone overflow (draw() cuts them); the stats and key hints add nothing.
+    for (const cols of [16, 20]) {
+      p.ui.stats = s;
+      const withStats = strip(p.header(cols));
+      p.ui.stats = {};
+      assert.equal(p.width(withStats), p.width(strip(p.header(cols))), `${name} at ${cols} cols`);
+    }
   }
 });
 
