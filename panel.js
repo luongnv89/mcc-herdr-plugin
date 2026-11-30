@@ -984,10 +984,27 @@ const needsFit = (rows, want, last) => rows > 0 && rows < want && rows !== last;
 // the divider either way and takes up to GROW_SHARE when that holds every row, else
 // MAX_SHARE: it never leaves the panel short of rows the split could show.
 let fitting = false;
+// A fit asked for while one runs (a double press of c, new content mid-fit) isn't
+// dropped: it runs once that one ends. Asked for more than once, it fills if any
+// asked to, and only grows if each asked to, since a grow can't shrink the panel.
+let pending = null;
 async function resize({ grow = false, fill = false } = {}) {
   ui.sized = wantedRows();
-  if (!SELF || fitting) return;
+  if (!SELF) return;
+  if (fitting) {
+    pending = pending ? { grow: pending.grow && grow, fill: pending.fill || fill } : { grow, fill };
+    return;
+  }
   fitting = true;
+  try {
+    for (let next = { grow, fill }; next; next = pending, pending = null) await fitOnce(next);
+  } finally {
+    pending = null;
+    fitting = false;
+  }
+}
+
+async function fitOnce({ grow, fill }) {
   try {
     let measured = false;
     for (let i = 0; i < 3; i++) {
@@ -1022,7 +1039,6 @@ async function resize({ grow = false, fill = false } = {}) {
     // A snap back that Herdr stopped short of every account, where it clamps the
     // divider, found the split too small too: later drags keep their place.
     if (grow && fitted != null && fitted < wantedRows()) full = fullKey();
-    fitting = false;
   }
 }
 
@@ -1315,7 +1331,7 @@ if (require.main === module) main();
 else module.exports = {
   width, fit, clip, until, since, clock, ago, detailColumns, toggleDetails, flag, parse, ordered, loginCommand, liveIssues, spendTexts, extrasFor, extrasWidth, withLiveLogins, firstError, columns, row, cell, cellWidthFor, peak, parentSplit, resizeStep, reasonText, findMcc, noticeLines, wantedRows, ui, draw,
   // The panel's height after a drag: fit it, when a drag settles, and a reset for tests.
-  needsFit, resize, settleResize, refit, resetFit: () => { panes = null; fitted = null; full = null; fitting = false; chrome = 0; },
+  needsFit, resize, settleResize, refit, resetFit: () => { panes = null; fitted = null; full = null; fitting = false; pending = null; chrome = 0; },
   // Where you work: the mark's source, one look, the cache read that asks again, and a reset for tests.
   parseHere, follow, load, refresh, resetHere: () => { target = null; hereDir = null; locating = false; lookups++; ui.here = null; mcc = null; },
   parseProcStat, cpuPercent, parseMeminfo, parseVmStat, parseNetDev, parseNetstat, parseDiskstats, parseIoreg, rate, step, formatBytes, formatRate, shortBytes, formatPair, memPercent, diskPercent, parseStatfs, readDisk, readout, label,

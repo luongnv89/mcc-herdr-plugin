@@ -310,6 +310,46 @@ test("collapsed, a drag never snaps the panel back", async (t) => {
   p.ui.collapsed = false;
 });
 
+// A second fit asked for while one runs (a double press of c, a double click on the
+// title) isn't dropped: it runs once the first ends, so the panel ends at its rows.
+test("a fit asked for while another runs still happens, after it", async (t) => {
+  accounts(5);
+  const tab = fakeTab(t, 60, { min: 0.01 });
+  const real = herdr;
+  // Toggle collapsed and fit; just as that fit's move lands, toggle back and fit again.
+  async function doubleToggle() {
+    let again = null;
+    tab.resized.length = 0;
+    herdr = (args) => {
+      const r = real(args);
+      if (!again && args[1] === "snapshot" && tab.resized.length) {
+        p.ui.collapsed = !p.ui.collapsed;
+        again = p.resize();
+      }
+      return r;
+    };
+    p.ui.collapsed = !p.ui.collapsed;
+    await p.resize();
+    herdr = real;
+    assert.ok(again, "the second fit was asked for mid-fit");
+    await again;
+  }
+  await p.resize();
+  assert.equal(tab.panel(), 10);
+  // Expanded, collapsed, then expanded again mid-fit: every account shows.
+  await doubleToggle();
+  assert.equal(p.ui.collapsed, false);
+  assert.equal(tab.panel(), p.wantedRows(), "expanded, the panel fits its accounts");
+  // Collapsed, expanded, then collapsed again mid-fit: only the header.
+  p.ui.collapsed = true;
+  await p.resize();
+  assert.equal(tab.panel(), 1);
+  await doubleToggle();
+  assert.equal(p.ui.collapsed, true);
+  assert.equal(tab.panel(), p.wantedRows(), "collapsed, the panel is back to its header");
+  p.ui.collapsed = false;
+});
+
 test("while Herdr doesn't answer, nothing moves and nothing fails", async (t) => {
   accounts(5);
   fakeTab(t, 60);
