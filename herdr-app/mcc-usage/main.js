@@ -12,7 +12,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { exec, home, theme, run, layout, props, nextCommand, readTextFile, window as appWindow } from "herdr";
-import { parse, ordered, liveIssues, firstWindow, spendText, spendPercent, firstError, notices, details, updatedLabel, blockHeight, SIZES, level, isStale, staleAge, unreadable, hasProblem } from "./usage.js";
+import { parse, ordered, liveIssues, firstWindow, spendShort, spendPercent, firstError, notices, details, updatedLabel, blockHeight, SIZES, level, isStale, staleAge, unreadable, hasProblem } from "./usage.js";
 import { parseProcStat, cpuPercent, parseMeminfo, parseVmStat, parseIostat, netDevNames, parseNetDev, parseNetstat, rate, step, formatPair, formatRate, shortBytes, memPercent, readout, label, statsTip } from "./system.js";
 
 const POLL = 30000;
@@ -292,11 +292,12 @@ export default class Usage extends View {
   }
 
   // An API-key profile's spend this month, in place of the two meters, in the
-  // usage colours of its budget when it has one.
+  // usage colours of its budget when it has one. The short form keeps its percent
+  // and !/!! inside the box; the budget is in the tooltip.
   spend(t, p) {
     const pct = spendPercent(p);
     return div().w(METER * 2 + 6).flex_none().text_right().text_size(11).truncate()
-      .text_color(pct == null ? (p.cost == null ? t.dim : t.foreground) : this.tone(t, Math.round(pct))).child(spendText(p));
+      .text_color(pct == null ? (p.cost == null ? t.dim : t.foreground) : this.tone(t, Math.round(pct))).child(spendShort(p));
   }
 
   // CPU and memory take the usage thresholds' colours; unread ones show dim.

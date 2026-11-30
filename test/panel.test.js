@@ -703,7 +703,7 @@ test("the seen and login columns show when there's room and data for them", () =
   assert.equal(p.columns(on - 1, 7, 1, x).bw, 20);
 });
 
-// Narrower layouts reserve no room for a stale row's age; the pane cuts it, as before.
+// Past the extra columns, the age keeps its room only while the windows fit beside it.
 test("rows with the extra columns never exceed the pane width, their age included", () => {
   const rows = [...p.parse(DEVIN_DOC), { ...p.parse(DOC)[2], lastActivity: "2026-10-01T00:00:00Z", loginExpiresAt: "2026-12-30T00:00:00Z" }];
   const x = p.extrasFor(rows, NOW);
@@ -715,6 +715,24 @@ test("rows with the extra columns never exceed the pane width, their age include
       assert.ok(p.width(text) <= cols, `${cols} cols: "${text}" is ${p.width(text)} wide`);
     }
   }
+});
+
+// The bars view without the extra columns: a stale row's age is its only sign of
+// being old (the cells don't dim), so it shows whole wherever the windows fit beside it.
+test("a stale row's age shows whole in the bars view without the extra columns", () => {
+  const v = { ...p.parse(DEVIN_DOC)[2], updatedAt: "2026-11-03T20:00:00Z" };
+  const rows = [v, { ...p.parse(DEVIN_DOC)[1], updatedAt: null }];
+  const x = { ...p.extrasFor(rows, NOW), active: false, login: false };
+  assert.equal(x.stale, true);
+  for (const cols of [44, 55, 70, 100]) {
+    const layout = p.columns(cols, 7, 1, x);
+    assert.equal(layout.compact, undefined, `${cols} cols`);
+    const text = strip(p.row(v, layout, null, NOW));
+    assert.match(text, /wk .*54% .* 2h ago$/, `${cols} cols: "${text}"`);
+    assert.ok(p.width(text) <= cols, `${cols} cols: "${text}" is ${p.width(text)} wide`);
+  }
+  // With no stale row, nothing is kept back: the same widths as before.
+  for (const cols of [44, 55, 70, 100]) assert.deepEqual(p.columns(cols, 7, 1, { ...x, stale: false }), p.columns(cols, 7, 1, null), `${cols} cols`);
 });
 
 test("a login end the live lookup found outlasts the cache read", () => {

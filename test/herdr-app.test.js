@@ -54,6 +54,27 @@ test("API-key profiles: their spend, no ⚠ and no mcc login, and last in the or
   assert.deepEqual(ordered(rows).map((p) => p.name), ["default", "api", "fresh"]);
 });
 
+// The row's spend sits in a fixed box that truncates: its short form keeps the
+// percent and the !/!! flag, so the budget warning isn't colour alone.
+test("an API-key row's spend keeps its percent and flag; the tooltip has them too", async () => {
+  const { parse, spendShort, details } = await usage();
+  const [warn, high, low] = parse(doc([
+    profile("warn", { status: "unavailable", reason: "no_data", est_cost_usd: 123.45, budget_usd: 150 }, { auth: "api_key" }),
+    profile("high", { status: "unavailable", reason: "no_data", est_cost_usd: 48.5, budget_usd: 50 }, { auth: "api_key" }),
+    profile("low", { status: "unavailable", reason: "no_data", est_cost_usd: 4.6, budget_usd: 50 }, { auth: "api_key" }),
+  ]));
+  assert.equal(spendShort(warn), "$123.45 (82%!)");
+  assert.equal(spendShort(high), "$48.50 (97%!!)");
+  assert.equal(spendShort(low), "$4.60 (9%)");
+  // Without a budget or a cost, as spendText says it.
+  assert.equal(spendShort({ ...high, budget: null }), "$48.50");
+  assert.equal(spendShort({ ...high, cost: null }), "no cost yet");
+  assert.equal(spendShort({ ...high, reason: "disabled" }), "usage off (MCC_NO_USAGE)");
+  assert.match(details(warn, null, NOW), /\nEst\. \$123\.45 this month of \$150\.00 budget \(82%!\)/);
+  assert.match(details(high, null, NOW), /budget \(97%!!\)/);
+  assert.match(details({ ...high, budget: null }, null, NOW), /\nEst\. \$48\.50 this month(\n|$)/);
+});
+
 test("Devin: its daily window first, its own login command, and an overage balance above zero", async () => {
   const { parse, firstWindow, notices, unreadable, details, loginCommand } = await usage();
   const [devin] = parse(doc([profile("devin", { status: "ok", daily: { percent: 30, resets_at: "2026-11-06T08:00:00Z" }, weekly: { percent: 54, resets_at: null }, overage_usd: 3.5 }, { provider: "devin" })]));

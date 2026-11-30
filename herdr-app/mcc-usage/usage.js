@@ -67,6 +67,14 @@ export function spendText(p) {
   const r = Math.round(pct);
   return `${dollars(p.cost)} of ${dollars(p.budget)} (${r}%${flag(r)})`;
 }
+// The row's form, without the budget (the tooltip has it), so the percent and its
+// !/!! fit the row's box and the warning isn't colour alone: $4.60 (9%), $48.50 (97%!!).
+export function spendShort(p) {
+  const pct = spendPercent(p);
+  if (pct == null || p.reason === "disabled") return spendText(p);
+  const r = Math.round(pct);
+  return `${dollars(p.cost)} (${r}%${flag(r)})`;
+}
 
 // The first line of mcc's stderr that isn't its --all risk notice.
 export const firstError = (stderr) => (stderr || "").split("\n").map((l) => l.trim()).find((l) => l && !l.startsWith("⚠")) ?? "";
@@ -149,7 +157,11 @@ export function details(p, issue, now = Date.now()) {
     return `${label}: ${pct}%${flag(pct)}${left ? `, resets in ${left}` : ""}`;
   };
   const lines = [`${p.name}${p.isDefault ? " (default)" : p.apiKey ? " (API key)" : ""}`];
-  if (p.apiKey) lines.push(p.cost == null ? spendText(p) : `Est. ${dollars(p.cost)} this month${p.budget != null ? ` of ${dollars(p.budget)} budget` : ""}`);
+  if (p.apiKey) {
+    const pct = spendPercent(p), r = pct == null ? null : Math.round(pct);
+    const share = r == null ? "" : ` (${r}%${flag(r)})`;
+    lines.push(p.cost == null ? spendText(p) : `Est. ${dollars(p.cost)} this month${p.budget != null ? ` of ${dollars(p.budget)} budget${share}` : ""}`);
+  }
   else if (unreadable(p)) lines.push(reasonText(issue ?? p.reason));
   else lines.push(part(p.provider === "devin" ? "Day" : "5 hours", firstWindow(p)[1]), part("Week", p.week));
   if (p.updatedAt) lines.push(`Updated ${ago(p.updatedAt, now)}`);

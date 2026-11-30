@@ -624,7 +624,8 @@ function extrasFor(profiles, now = Date.now()) {
   return { active: profiles.some((p) => p.lastActivity), login: profiles.some((p) => p.loginExpiresAt), stale: profiles.some((p) => isStale(p, now)) };
 }
 // "  seen 23h" is 11 wide, "  login 29d23h" 14, " 30d ago" 8.
-const extrasWidth = (x) => (x?.active ? 11 : 0) + (x?.login ? 14 : 0) + (x?.stale ? 8 : 0);
+const STALE_WIDTH = 8;
+const extrasWidth = (x) => (x?.active ? 11 : 0) + (x?.login ? 14 : 0) + (x?.stale ? STALE_WIDTH : 0);
 // The extra columns appear only while the bars can stay this wide beside them.
 const EXTRAS_MIN_BAR = 8;
 
@@ -649,11 +650,16 @@ function columns(cols, nameWidth, indexWidth = 1, extras = null) {
     const bw = Math.min(20, Math.floor(room / 2) - 1);
     if (bw >= EXTRAS_MIN_BAR) return { indexWidth, nameWidth, bw, reset: true, extras: { active: extras.active, login: extras.login } };
   }
-  for (const reset of [true, false]) {
-    const room = cols - fixed - 2 * cellWidthFor(0, reset);
-    const bw = Math.min(20, Math.floor(room / 2) - 1);
-    if (bw >= 4) return { indexWidth, nameWidth, bw, reset };
-    if (room >= 0 && reset) return { indexWidth, nameWidth, bw: 0, reset };
+  // A stale row's " 2h ago" goes after its marker, and is the only sign there its
+  // numbers are old: while the two windows still fit beside it, keep room for it,
+  // giving up bars and the countdown first. Narrower than that, the pane cuts it.
+  for (const tail of extras?.stale ? [STALE_WIDTH, 0] : [0]) {
+    for (const reset of [true, false]) {
+      const room = cols - fixed - tail - 2 * cellWidthFor(0, reset);
+      const bw = Math.min(20, Math.floor(room / 2) - 1);
+      if (bw >= 4) return { indexWidth, nameWidth, bw, reset };
+      if (room >= 0) return { indexWidth, nameWidth, bw: 0, reset };
+    }
   }
   const room = cols - fixed - 2 * cellWidthFor(0, false);
   if (nameWidth + room >= 4) return { indexWidth, nameWidth: nameWidth + Math.min(0, room), bw: 0, reset: false };
