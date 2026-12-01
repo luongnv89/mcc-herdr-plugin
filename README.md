@@ -147,7 +147,7 @@ plugin doesn't bind one. Without a key, run `herdr plugin action invoke mcc-herd
 
 | Key or click | Does |
 | --- | --- |
-| `r`, or click **↻ refresh** (expanded, anywhere right of the title) | Look every account's usage up live. The button then reads ✓ updated or ✗ failed; a failed refresh leaves a line saying why until one succeeds |
+| `r`, or click **↻ refresh** (expanded, anywhere right of the title) | Look every account's usage up live. The button spins while it runs, then reads ✓ updated or ✗ failed; a failed refresh leaves a line saying why until one succeeds |
 | `c`, Enter, or click the title (collapsed, also the summary) | Collapse or expand |
 | `d`, or click **d details** in the footer (expanded) | Switch between the bars and the details |
 | `↑` `↓`, `j` `k`, or the wheel | Scroll when the accounts don't fit |
@@ -269,6 +269,8 @@ own version: a **Usage** section in the left sidebar, right under **Agents**.
   API-key profiles last. Devin's first bar is its daily window. An API-key profile
   shows its spend this month (`$4.60 of $50.00 (9%)`) instead of bars, and never a ⚠
   or an `mcc login` line.
+- Devin shows any overage balance in a line under the rows, and `devin auth login`
+  when its login has run out.
 - Each row shows a window's percent, with mcc's `!` from 80% and `!!` from 95%, and
   the time until it resets. As in the terminal panel, a wider sidebar adds a bar
   before each percent (about 290 px and up), and a narrower one drops the bars first,

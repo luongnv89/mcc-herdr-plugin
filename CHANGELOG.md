@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0 (2026-12-01)
+
 The terminal panel now does everything rex-mcc, its Rex twin, does.
 
 - **Claude Code's status on the title row.** After `mcc usage`, the title row names Claude Code's service status from its component on [status.claude.com](https://status.claude.com): **● Operational** in green, **▲ Degraded** in yellow, **✕ Partial outage** or **✕ Outage** in red, **◆ Maintenance** in cyan, or a dim **? Status unknown** when it can't be read. A wide pane says `● Claude Code operational`; narrower, `● Operational`, then the mark alone. Operational and unknown use only the room the rest of the row leaves; a degraded, outage or maintenance state goes ahead of the summary and the keys. The panel requests `https://status.claude.com/api/v2/components.json` with Node's `fetch` when it opens, then again once the answer is a minute old, and gives up after 10 seconds.
