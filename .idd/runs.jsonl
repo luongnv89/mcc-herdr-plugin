@@ -1,0 +1,2 @@
+{"ts":"2026-11-11T18:24:35Z","issue":2,"mode":"interactive","skill":"issue-resolver","complexity":"medium","profile":"full","qa_cycles":1,"ceiling":2,"outcome":"success","pr":3,"duration_s":25745,"phases":{"preflight":87,"research":207,"plan":668,"implement":24563,"qa":151,"deliver":69}}
+{"ts":"2026-11-17T18:56:41Z","issue":4,"mode":"interactive","skill":"issue-resolver","complexity":"high","profile":"full","qa_cycles":1,"ceiling":5,"outcome":"success","pr":5,"duration_s":4596,"phases":{"preflight":658,"research":142,"plan":2738,"implement":867,"qa":130,"deliver":61}}
