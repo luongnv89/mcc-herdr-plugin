@@ -3,7 +3,9 @@
 // every account up live (`mcc usage --all`). Between refreshes it rereads mcc's
 // cache (`mcc usage --json-v2`, a local file read) every 30 seconds while shown.
 // Above the accounts, a line with this machine's CPU, memory and network, sampled
-// every 5 seconds while shown.
+// every 5 seconds while shown. The header names Claude Code's service status, from
+// status.claude.com, read once a minute. As the sidebar narrows, the rows drop their
+// bars, then the 5-hour reset time, then the weekly one, as the terminal panel does.
 //
 // It lives in a layout block (id "mcc-usage", or props.block) and sizes that
 // block to its rows with layout.resize. Key commands: mcc-usage.toggle, .show,
@@ -11,8 +13,8 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { exec, home, theme, run, layout, props, nextCommand, readTextFile, window as appWindow } from "herdr";
-import { parse, ordered, liveIssues, firstWindow, spendShort, spendPercent, firstError, notices, details, updatedLabel, blockHeight, SIZES, level, isStale, staleAge, unreadable, hasProblem } from "./usage.js";
+import { exec, home, theme, run, layout, props, nextCommand, readTextFile, checking, window as appWindow } from "herdr";
+import { parse, ordered, liveIssues, firstWindow, spendShort, spendPercent, firstError, notices, details, updatedLabel, blockHeight, SIZES, level, isStale, staleAge, unreadable, hasProblem, flag, until, CELL, cellWidth, cellsWidth, cellLayout, STATUS, STATUS_URL, STATUS_TIMEOUT, statusState, statusDue, statusText } from "./usage.js";
 import { parseProcStat, cpuPercent, parseMeminfo, parseVmStat, parseIostat, netDevNames, parseNetDev, parseNetstat, rate, step, formatPair, formatRate, shortBytes, memPercent, readout, label, statsTip } from "./system.js";
 
 const POLL = 30000;
@@ -23,8 +25,11 @@ const STATS = 5000, STATS_TIMEOUT = 4000;
 // sections (agents, workspace-chrome) have it.
 const RAIL = 160;
 const ICON = (name) => `mods/mcc-usage/${name}.svg`;
-// Meter widths, px: bar, gap, percent.
-const BAR = 22, PCT = 30, METER = BAR + 5 + PCT;
+// The sidebar's width before the section has measured its own.
+const SIDEBAR = 268;
+// The header's padding, its two buttons and the gaps between them, and the "Usage"
+// title, in px: what the status can't have.
+const HEADER_FIXED = 32 + 22 + 22 + 3 * 2 + 40;
 // Stale numbers keep their threshold colour, faded to this.
 const FADED = 0.45;
 
@@ -52,9 +57,13 @@ export default class Usage extends View {
     this.netBase = null;   // the last byte counters, for the next network rate
     this.virtual = new Map(); // interface name → whether Linux lists it as virtual
     this.epoch = 0;        // bumped on hide and show, so a sample that was running then is dropped
+    this.status = null;    // Claude Code's status: { state, at }, a STATUS key and when it was read
+    this.statusing = false;
 
     cx.timer.every(POLL, (cx) => { if (!this.hidden) this.load(cx); });
     cx.timer.every(STATS, (cx) => { if (!this.hidden) this.sample(cx); });
+    // Claude Code's status, hidden or not: the tick only reads once the last answer is a minute old.
+    cx.timer.every(STATS, (cx) => this.pollStatus(cx));
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
@@ -66,6 +75,38 @@ export default class Usage extends View {
     });
     if (!this.hidden) { this.load(cx); this.sample(cx); }
     else this.fit();
+    this.pollStatus(cx);
+  }
+
+  // Claude Code's status: read when there's none yet or it's a minute old, while the
+  // window shows. Anything but a clear answer in STATUS_TIMEOUT reads as unknown.
+  // Never while herdr-app check loads the mod.
+  pollStatus(cx) {
+    if (checking() || this.statusing || appWindow()?.visible === false || !statusDue(this.status, Date.now())) return;
+    this.statusing = true;
+    cx.spawn(async (cx) => {
+      let state = "unknown";
+      try {
+        const answer = await Promise.race([this.readStatus().catch(() => null), cx.sleep(STATUS_TIMEOUT).then(() => null)]);
+        if (answer) state = statusState(answer);
+      } catch {}
+      this.status = { state, at: Date.now() };
+      this.statusing = false;
+      cx.notify();
+    });
+  }
+
+  // status.claude.com's answer, parsed, or null: with the app's fetch, else (none, or
+  // one that can't reach it) with curl on this computer.
+  async readStatus() {
+    if (typeof fetch === "function") {
+      try {
+        const r = await fetch(STATUS_URL);
+        return r.ok ? await r.json() : null;
+      } catch {}
+    }
+    const r = await exec("curl", ["-fsS", "--max-time", String(STATUS_TIMEOUT / 1000), STATUS_URL], { timeout: STATUS_TIMEOUT + 2000 });
+    return r.code === 0 ? JSON.parse(r.stdout) : null;
   }
 
   // Runs mcc: from PATH, else where its installers put it. Remembers which one worked.
@@ -245,10 +286,13 @@ export default class Usage extends View {
 
   header(t) {
     return h_flex().px(16).h(41).pt(14).pb(5).flex_none().gap(2).items_center()
-      .child(div().id("mu-title").flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.dim)
+      .child(div().id("mu-title").flex_none().text_size(11.5).font_medium().text_color(t.dim)
         .cursor_pointer().hover((s) => s.text_color(t.foreground))
         .role("button").accessibility_label(this.hidden ? "Show usage" : "Hide usage")
         .on_click((_e, cx) => this.toggle(cx)).child("Usage"))
+      // Claude Code's status follows the title, as in the terminal panel.
+      .when(Boolean(this.status), (el) => el.child(div().w(4).flex_none()).child(this.statusMark(t, this.sectionWidth() - HEADER_FIXED - 4)))
+      .child(div().flex_1())
       .when(!this.hidden, (el) => el.child(this.refreshing
         ? div().size(22).flex_none().flex().items_center().justify_center().role("progress_indicator").accessibility_label("Refreshing usage")
           .child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900))
@@ -256,47 +300,59 @@ export default class Usage extends View {
       .child(this.eye(t));
   }
 
+  // Claude Code's status, once it's read: the longest way to say it that fits `room`
+  // px, down to its mark alone. Not a button: a click on it does nothing.
+  statusMark(t, room) {
+    const s = STATUS[this.status.state] ?? STATUS.unknown;
+    const color = { ok: t.ansi2, warn: t.ansi3, error: t.ansi1, accent: t.ansi6 ?? t.accent, dim: t.dim }[s.tone] ?? t.dim;
+    return div().id("mu-status").flex_none().text_size(11.5).text_color(color).child(statusText(this.status.state, room))
+      .tooltip(`Claude Code: ${s.word}, from status.claude.com`).accessibility_label(`Claude Code status: ${s.word}`);
+  }
+
+  // The section's width: its own once measured, else the sidebar's.
+  sectionWidth() {
+    return this.width ?? find(layout(), "sidebar")?.size?.px ?? SIDEBAR;
+  }
+
   tone(t, pct) {
     const l = level(pct);
     return l === "high" ? t.ansi1 : l === "warn" ? t.ansi3 : t.ansi2;
   }
 
-  // A small bar and the percent. Stale numbers show faded.
-  meter(t, w, stale) {
-    if (!w) {
-      return h_flex().w(METER).flex_none().gap(5).items_center()
-        .child(div().w(BAR).h(4).rounded(2).bg(t.border))
-        .child(div().w(PCT).text_right().text_size(11.5).text_color(t.dim).child("—"));
-    }
-    const pct = Math.round(w.percent), color = this.tone(t, pct);
-    const fill = Math.max(0, Math.min(BAR, Math.round((pct / 100) * BAR)));
-    return h_flex().w(METER).flex_none().gap(5).items_center().when(stale, (el) => el.opacity(FADED))
-      .child(div().w(BAR).h(4).rounded(2).bg(t.border).overflow_hidden().child(div().w(fill).h(4).bg(color)))
-      .child(div().w(PCT).text_right().text_size(11.5).text_color(color).child(`${pct}%`));
+  // One window's cell: a small bar when `bars`, the percent with mcc's !/!!, and the
+  // time until it resets when `reset`. Stale numbers show faded.
+  meter(t, w, stale, bars, reset, now) {
+    const pct = w ? Math.round(w.percent) : null, color = w ? this.tone(t, pct) : t.dim;
+    const fill = w ? Math.max(0, Math.min(CELL.bar, Math.round((pct / 100) * CELL.bar))) : 0;
+    return h_flex().w(cellWidth(bars, reset)).flex_none().gap(CELL.gap).items_center().when(Boolean(w) && stale, (el) => el.opacity(FADED))
+      .when(bars, (el) => el.child(div().w(CELL.bar).h(4).flex_none().rounded(2).bg(t.border).overflow_hidden().child(div().w(fill).h(4).bg(color))))
+      .child(div().w(CELL.pct).flex_none().text_right().text_size(11.5).text_color(color).child(w ? `${pct}%${flag(pct)}` : "—"))
+      .when(reset, (el) => el.child(div().w(CELL.reset).flex_none().truncate().text_size(10.5).text_color(t.dim).child(w ? until(w.resetsAt, now) : "")));
   }
 
-  row(t, p, now) {
+  row(t, p, now, l) {
     const issue = this.issues[p.name];
     const warn = hasProblem(p, issue);
     const stale = isStale(p, now), age = staleAge(p, now);
-    return h_flex().id(`mu-${p.name}`).h(24).px(8).flex_none().gap(6).items_center().rounded(6)
+    return h_flex().id(`mu-${p.name}`).h(24).px(8).flex_none().gap(CELL.rowGap).items_center().rounded(6).overflow_hidden()
       .hover((s) => s.bg(t.hover)).tooltip(details(p, issue, now))
       .child(div().flex_1().min_w(0).truncate().text_color(warn ? t.ansi3 : p.isDefault ? t.foreground : t.muted).child(p.name))
       .when(warn, (el) => el.child(div().flex_none().text_color(t.ansi3).child("⚠")))
       // Stale numbers say how old they are, not only by fading.
       .when(Boolean(age), (el) => el.child(h_flex().flex_none().gap(2).items_center().text_size(10.5).text_color(t.dim)
         .child(svg("mods/workspace-chrome/clock.svg").size(10)).child(age)))
-      .when(unreadable(p), (el) => el.child(div().w(METER * 2 + 6).flex_none().text_right().text_size(11).text_color(t.dim).truncate().child("unavailable")))
-      .when(p.apiKey, (el) => el.child(this.spend(t, p)))
-      .when(!p.apiKey && !unreadable(p), (el) => el.child(this.meter(t, firstWindow(p)[1], stale)).child(this.meter(t, p.week, stale)));
+      .when(unreadable(p), (el) => el.child(div().w(cellsWidth(l)).flex_none().text_right().text_size(11).text_color(t.dim).truncate().child("unavailable")))
+      .when(p.apiKey, (el) => el.child(this.spend(t, p, l)))
+      .when(!p.apiKey && !unreadable(p), (el) => el.child(h_flex().flex_none().gap(CELL.between).items_center()
+        .child(this.meter(t, firstWindow(p)[1], stale, l.bars, l.reset, now)).child(this.meter(t, p.week, stale, l.bars, l.resetWeek, now))));
   }
 
   // An API-key profile's spend this month, in place of the two meters, in the
   // usage colours of its budget when it has one. The short form keeps its percent
   // and !/!! inside the box; the budget is in the tooltip.
-  spend(t, p) {
+  spend(t, p, l) {
     const pct = spendPercent(p);
-    return div().w(METER * 2 + 6).flex_none().text_right().text_size(11).truncate()
+    return div().w(cellsWidth(l)).flex_none().text_right().text_size(11).truncate()
       .text_color(pct == null ? (p.cost == null ? t.dim : t.foreground) : this.tone(t, Math.round(pct))).child(spendShort(p));
   }
 
@@ -370,22 +426,27 @@ export default class Usage extends View {
       });
 
     if (rail) {
-      return root.pt(8).child(h_flex().h(24).flex_none().items_center().justify_center().child(this.eye(t)))
+      return root.pt(8).child(h_flex().h(24).flex_none().gap(4).items_center().justify_center()
+        .when(Boolean(this.status), (el) => el.child(this.statusMark(t, 0))).child(this.eye(t)))
         .when(!this.hidden, (el) => el.child(v_flex().id("mu-rail").flex_1().min_h(0).overflow_y_scrollbar()
           .children(this.railStats(t))
           .children(this.profiles.map((p) => this.railRow(t, p, now)))));
     }
 
+    const l = cellLayout(this.sectionWidth());
+    // A column's label sits over its percent.
+    const columnLabel = (text, reset) => h_flex().w(cellWidth(l.bars, reset)).flex_none().gap(CELL.gap)
+      .when(l.bars, (el) => el.child(div().w(CELL.bar).flex_none()))
+      .child(div().w(CELL.pct).flex_none().text_right().child(text));
     const placeholder = !this.loaded ? "Loading…" : !this.profiles.length && !this.error ? "No mcc profiles" : null;
     return root.child(this.header(t)).when(!this.hidden, (el) => el.child(
       v_flex().id("mu-list").flex_1().min_h(0).px(8).overflow_y_scrollbar()
         .child(this.statsLine(t))
         .child(h_flex().h(20).px(8).flex_none().gap(6).items_center().text_size(10.5).text_color(t.dim)
           .child(div().flex_1().min_w(0).truncate().child(updatedLabel(this.profiles, this.lastLive, now)))
-          .child(div().w(METER).flex_none().text_right().child("5h"))
-          .child(div().w(METER).flex_none().text_right().child("week")))
+          .child(h_flex().flex_none().gap(CELL.between).child(columnLabel("5h", l.reset)).child(columnLabel("week", l.resetWeek))))
         .when(Boolean(placeholder), (el) => el.child(div().h(24).px(8).flex_none().flex().items_center().text_color(t.dim).child(placeholder)))
-        .children(this.profiles.map((p) => this.row(t, p, now)))
+        .children(this.profiles.map((p) => this.row(t, p, now, l)))
         .children(this.lines().map((n, i) => div().id(`mu-note-${i}`).h(18).px(8).flex_none().flex().items_center()
           .text_size(11).text_color(n.error ? t.ansi1 : t.ansi3).tooltip(n.text).child(div().min_w(0).truncate().child(n.text))))));
   }

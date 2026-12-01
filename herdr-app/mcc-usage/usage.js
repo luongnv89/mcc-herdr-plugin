@@ -187,3 +187,70 @@ export function blockHeight({ hidden, rows, notices: lines = 0, rail = false, st
   if (hidden) return SIZES.header;
   return SIZES.header + (stats ? SIZES.stats : 0) + SIZES.labels + Math.max(1, rows) * SIZES.row + lines * SIZES.notice + SIZES.bottom;
 }
+
+// ── Row layout ──────────────────────────────────────────────────────────────
+
+// Each window's cell, in px: an optional bar, the percent with mcc's !/!!, and an
+// optional time until it resets. `name` is the least the account's name keeps;
+// `pad` the list's and the row's padding, both sides.
+export const CELL = { bar: 22, pct: 36, reset: 34, gap: 4, between: 8, name: 44, rowGap: 6, pad: 32 };
+// One cell's width: `bars` adds the bar, `reset` the countdown.
+export const cellWidth = (bars, reset) => (bars ? CELL.bar + CELL.gap : 0) + CELL.pct + (reset ? CELL.gap + CELL.reset : 0);
+// Both cells and the gap between them, as a row lays them out.
+export const cellsWidth = (l) => cellWidth(l.bars, l.reset) + CELL.between + cellWidth(l.bars, l.resetWeek);
+
+// How a row is laid out in a section `width` px wide, as the terminal panel narrows
+// its rows: the widest that fits, dropping the bars, then the 5-hour countdown, then
+// the weekly one. So a narrow sidebar still shows when the week resets, and the
+// narrowest rows are the name and the two percents. The column labels sit on a line
+// of their own here and take no room from the rows, so they stay.
+export function cellLayout(width) {
+  const room = width - CELL.pad - CELL.name - CELL.rowGap;
+  for (const l of [
+    { bars: true, reset: true, resetWeek: true },
+    { bars: false, reset: true, resetWeek: true },
+    { bars: false, reset: false, resetWeek: true },
+  ]) if (cellsWidth(l) <= room) return l;
+  return { bars: false, reset: false, resetWeek: false };
+}
+
+// ── Claude Code's status ────────────────────────────────────────────────────
+
+// Claude Code's own status: its component on status.claude.com, read again once the
+// last answer is STATUS_POLL old, and given up on after STATUS_TIMEOUT. As in the
+// terminal panel.
+export const STATUS_URL = "https://status.claude.com/api/v2/components.json";
+export const STATUS_COMPONENT = "claude code";
+export const STATUS_POLL = 60000;
+export const STATUS_TIMEOUT = 10000;
+// A glyph of its own for each kind of state, so it reads without colour too; `tone`
+// names the theme colour.
+export const STATUS = {
+  operational: { mark: "●", word: "Operational", tone: "ok" },
+  degraded_performance: { mark: "▲", word: "Degraded", tone: "warn" },
+  partial_outage: { mark: "✕", word: "Partial outage", tone: "error" },
+  major_outage: { mark: "✕", word: "Outage", tone: "error" },
+  under_maintenance: { mark: "◆", word: "Maintenance", tone: "accent" },
+  unknown: { mark: "?", word: "Status unknown", tone: "dim" },
+};
+
+// The Claude Code component's state in a components.json answer: a STATUS key, or
+// "unknown" when there's no such component or it names a state STATUS doesn't list.
+export function statusState(json) {
+  const list = json?.components;
+  const c = Array.isArray(list) ? list.find((x) => typeof x?.name === "string" && x.name.trim().toLowerCase() === STATUS_COMPONENT) : null;
+  return typeof c?.status === "string" && Object.hasOwn(STATUS, c.status) ? c.status : "unknown";
+}
+
+// Whether the status is due a read at `now`: none yet, or STATUS_POLL old.
+export const statusDue = (status, now) => !status || now - status.at >= STATUS_POLL;
+
+// The ways to say a status, longest first: it names Claude Code where there's room.
+export const statusTexts = (s) => [`${s.mark} Claude Code ${s.word.toLowerCase()}`, `${s.mark} ${s.word}`, s.mark];
+// About how wide a character of the header's 11.5 px text is, in px.
+export const STATUS_CHAR = 6.4;
+// The longest way to say `state` that fits `room` px; the mark alone at the least.
+export function statusText(state, room) {
+  const texts = statusTexts(STATUS[state] ?? STATUS.unknown);
+  return texts.find((t) => [...t].length * STATUS_CHAR <= room) ?? texts.at(-1);
+}

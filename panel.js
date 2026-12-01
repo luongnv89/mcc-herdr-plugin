@@ -39,6 +39,12 @@ const STALE = 3600000;
 // and no command that reads them may run into the next sample.
 const STATS = 5000;
 const STATS_TIMEOUT = 4000;
+// Claude Code's own status: its component on status.claude.com, read again once
+// the last answer is STATUS_POLL old, and given up on after STATUS_TIMEOUT.
+const STATUS_URL = "https://status.claude.com/api/v2/components.json";
+const STATUS_COMPONENT = "claude code";
+const STATUS_POLL = 60000;
+const STATUS_TIMEOUT = 10000;
 // The online and disk activity dots on a narrow stats line blink on and off at this pace.
 const BLINK = 1000;
 // A refresh spins at least this long, so a quick one is still seen, and then says
@@ -594,10 +600,12 @@ function bar(pct, w) {
   return tone(pct)("█".repeat(filled)) + dim("░".repeat(w - filled));
 }
 
-// One window's cell. `bw` is the bar width (0 for none); `reset` adds the countdown.
+// One window's cell. `label` is "5h", "1d" or "wk" (null for none: a narrow pane
+// drops them, as the first window is always first); `bw` is the bar width (0 for
+// none); `reset` adds the countdown.
 // Widths: label 3 + bar (bw + 1) + percent 4 + flag 2 + countdown 6 (+1).
 function cell(label, w, bw, reset, now) {
-  let out = dim(label + " ");
+  let out = label ? dim(label + " ") : "";
   if (!w) {
     if (bw) out += dim("·".repeat(bw)) + " ";
     out += dim(padStart("—", 4)) + "  ";
@@ -610,7 +618,9 @@ function cell(label, w, bw, reset, now) {
   if (reset) out += " " + dim(padEnd(until(w.resetsAt, now), 6));
   return out;
 }
-const cellWidthFor = (bw, reset) => 3 + (bw ? bw + 1 : 0) + 6 + (reset ? 7 : 0);
+const cellWidthFor = (bw, reset, labels = true) => (labels ? 3 : 0) + (bw ? bw + 1 : 0) + 6 + (reset ? 7 : 0);
+// Both windows' cells and the gap between them, as a row lays them out.
+const windowsWidth = (l) => 2 + cellWidthFor(l.bw, l.reset, l.labels !== false) + cellWidthFor(l.bw, l.reset || l.resetWeek, l.labels !== false);
 
 // The window a row shows first: the 5-hour one, or Devin's daily one.
 const firstWindow = (p) => (p.provider === "devin" ? ["1d", p.day] : ["5h", p.five]);
@@ -624,8 +634,7 @@ function extrasFor(profiles, now = Date.now()) {
   return { active: profiles.some((p) => p.lastActivity), login: profiles.some((p) => p.loginExpiresAt), stale: profiles.some((p) => isStale(p, now)) };
 }
 // "  seen 23h" is 11 wide, "  login 29d23h" 14, " 30d ago" 8.
-const STALE_WIDTH = 8;
-const extrasWidth = (x) => (x?.active ? 11 : 0) + (x?.login ? 14 : 0) + (x?.stale ? STALE_WIDTH : 0);
+const extrasWidth = (x) => (x?.active ? 11 : 0) + (x?.login ? 14 : 0) + (x?.stale ? 8 : 0);
 // The extra columns appear only while the bars can stay this wide beside them.
 const EXTRAS_MIN_BAR = 8;
 
@@ -640,8 +649,11 @@ function extraCells(p, x, now) {
 }
 
 // How a row is laid out at `cols`: the widest that fits, dropping the extra columns,
-// then bars, then the countdown. `indexWidth` is the width of the widest account
-// number; `extras` (from extrasFor) the extra columns there's data for.
+// then bars, then the "5h" and "wk" labels (the first window is always first), then
+// the 5-hour countdown, then the weekly one. So the narrowest rows are the name and
+// the two percents, and the weekly reset is the first thing back as the pane widens.
+// `indexWidth` is the width of the widest account number; `extras` (from extrasFor)
+// the extra columns there's data for.
 function columns(cols, nameWidth, indexWidth = 1, extras = null) {
   const lead = indexWidth + 1; // the account number and the space after it
   const fixed = 1 + lead + nameWidth + 2 + 2 + 2; // indent, number, name, gap, gap between windows, marker
@@ -650,19 +662,18 @@ function columns(cols, nameWidth, indexWidth = 1, extras = null) {
     const bw = Math.min(20, Math.floor(room / 2) - 1);
     if (bw >= EXTRAS_MIN_BAR) return { indexWidth, nameWidth, bw, reset: true, extras: { active: extras.active, login: extras.login } };
   }
-  // A stale row's " 2h ago" goes after its marker, and is the only sign there its
-  // numbers are old: while the two windows still fit beside it, keep room for it,
-  // giving up bars and the countdown first. Narrower than that, the pane cuts it.
-  for (const tail of extras?.stale ? [STALE_WIDTH, 0] : [0]) {
-    for (const reset of [true, false]) {
-      const room = cols - fixed - tail - 2 * cellWidthFor(0, reset);
-      const bw = Math.min(20, Math.floor(room / 2) - 1);
-      if (bw >= 4) return { indexWidth, nameWidth, bw, reset };
-      if (room >= 0) return { indexWidth, nameWidth, bw: 0, reset };
-    }
+  const room = cols - fixed - 2 * cellWidthFor(0, true);
+  const bw = Math.min(20, Math.floor(room / 2) - 1);
+  if (bw >= 4) return { indexWidth, nameWidth, bw, reset: true, labels: true };
+  if (room >= 0) return { indexWidth, nameWidth, bw: 0, reset: true, labels: true };
+  // No labels: both countdowns, then only the weekly one, then neither.
+  for (const [reset, resetWeek] of [[true, true], [false, true]]) {
+    const l = { indexWidth, nameWidth, bw: 0, reset, resetWeek, labels: false };
+    if (cols - fixed + 2 - windowsWidth(l) >= 0) return l;
   }
-  const room = cols - fixed - 2 * cellWidthFor(0, false);
-  if (nameWidth + room >= 4) return { indexWidth, nameWidth: nameWidth + Math.min(0, room), bw: 0, reset: false };
+  const bare = { indexWidth, nameWidth, bw: 0, reset: false, resetWeek: false, labels: false };
+  const left = cols - fixed + 2 - windowsWidth(bare);
+  if (nameWidth + left >= 4) return { ...bare, nameWidth: nameWidth + Math.min(0, left) };
   // Too narrow for two cells: "1 name 12/81%!" (the 5-hour, then the weekly percent).
   return { indexWidth, nameWidth: Math.max(1, Math.min(nameWidth, cols - 14 - lead)), compact: true };
 }
@@ -709,7 +720,7 @@ function spendCells(p, layout, now) {
   const pct = spendPercent(p);
   const color = pct == null ? (p.cost == null ? dim : (x) => x) : tone(Math.round(pct));
   if (layout.compact) return " " + color(spendText(p, 10));
-  const span = 2 + 2 * cellWidthFor(layout.bw, layout.reset);
+  const span = windowsWidth(layout);
   let out = dim("api ");
   let room = span - 4;
   // "api " is a column wider than "5h ", so the bar is a column shorter: it ends
@@ -738,12 +749,14 @@ function row(p, layout, issue, now = Date.now(), here = null) {
   }
   const extras = layout.extras ? extraCells(p, layout.extras, now) : "";
   if (p.status !== "ok" && !first && !p.week) {
-    const span = 2 + 2 * cellWidthFor(layout.bw, layout.reset);
+    const span = windowsWidth(layout);
     // As wide as a row's two windows, so the columns after it line up.
     return `${label}  ${dim(padEnd(fit(reasonText(p.reason), span - 2), span))}${extras}${marker}`;
   }
   const stale = isStale(p, now) ? dim(` ${ago(p.updatedAt, now)}`) : "";
-  return `${label}  ${cell(firstLabel, first, layout.bw, layout.reset, now)}  ${cell("wk", p.week, layout.bw, layout.reset, now)}${extras}${marker}${stale}`;
+  const labels = layout.labels !== false;
+  const cells = `${cell(labels ? firstLabel : null, first, layout.bw, layout.reset, now)}  ${cell(labels ? "wk" : null, p.week, layout.bw, layout.reset || layout.resetWeek, now)}`;
+  return `${label}  ${cells}${extras}${marker}${stale}`;
 }
 
 // The highest percent of one window across accounts, for the collapsed header.
@@ -822,6 +835,10 @@ const ui = {
   ioBase: null,
   sampling: false,
   here: null,        // the profile mcc would start in your pane's folder, or null
+  // Claude Code's status: { state, at }, a STATUS key and when it was read; null
+  // until the first read. statusing while a read runs.
+  status: null,
+  statusing: false,
 };
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 let mcc = null;
@@ -1133,6 +1150,55 @@ async function toggleCollapsed() {
   draw();
 }
 
+// ── Claude Code's status ────────────────────────────────────────────────────
+
+// Claude Code's status, by its component's status on status.claude.com: a glyph
+// of its own for each kind of state, so it reads without color too.
+const STATUS = {
+  operational: { mark: "●", word: "Operational", style: green },
+  degraded_performance: { mark: "▲", word: "Degraded", style: yellow },
+  partial_outage: { mark: "✕", word: "Partial outage", style: red },
+  major_outage: { mark: "✕", word: "Outage", style: red },
+  under_maintenance: { mark: "◆", word: "Maintenance", style: accent },
+  unknown: { mark: "?", word: "Status unknown", style: dim },
+};
+// The states that take the title line's room ahead of the summary and the keys.
+const ALERT = new Set(["degraded_performance", "partial_outage", "major_outage", "under_maintenance"]);
+
+// The ways to say a status, longest first: it names Claude Code where there's room.
+const statusTexts = (s) => [`${s.mark} Claude Code ${s.word.toLowerCase()}`, `${s.mark} ${s.word}`, s.mark];
+
+// Reads the Claude Code component's status into ui.status: "unknown" when the page
+// has no such component, names a state STATUS doesn't list, fails, doesn't answer in
+// STATUS_TIMEOUT, or Node has no fetch. It never throws, so a tick can leave it unawaited.
+async function fetchStatus() {
+  if (ui.statusing) return;
+  ui.statusing = true;
+  let state = "unknown";
+  try {
+    if (typeof globalThis.fetch === "function") {
+      const r = await globalThis.fetch(STATUS_URL, { signal: AbortSignal.timeout(STATUS_TIMEOUT) });
+      if (r.ok) {
+        const list = (await r.json())?.components;
+        const c = Array.isArray(list) ? list.find((x) => typeof x?.name === "string" && x.name.trim().toLowerCase() === STATUS_COMPONENT) : null;
+        if (typeof c?.status === "string" && Object.hasOwn(STATUS, c.status)) state = c.status;
+      } else await r.body?.cancel();
+    }
+  } catch {
+    // Offline, refused, timed out or not JSON: the title line says the status is unknown.
+  }
+  ui.status = { state, at: Date.now() };
+  ui.statusing = false;
+  draw();
+}
+
+// Reads the status when there's none yet or it's STATUS_POLL old: at start, then on
+// each stats tick, collapsed or not.
+function pollStatus(now = Date.now()) {
+  if (ui.status && now - ui.status.at < STATUS_POLL) return;
+  return fetchStatus();
+}
+
 // ── Draw ────────────────────────────────────────────────────────────────────
 
 // Lines under the table: why an account couldn't be read, and what to run.
@@ -1165,7 +1231,17 @@ function header(cols) {
   // The info text's room: a space after the title, one plain space before the button
   // so its highlight never touches the text, and the last column left free.
   const room = cols - width(title) - width(refreshLabel) - 3;
-  let info = "", keys = "", infoRoom = room;
+  // Claude Code's status follows the title. A degraded, outage or maintenance state
+  // takes its room first; operational or unknown only what the rest leaves, so the
+  // summary or "updated …" text reads as it would without it.
+  const status = ui.status ? STATUS[ui.status.state] ?? STATUS.unknown : null;
+  const urgent = Boolean(status) && ALERT.has(ui.status.state);
+  const pick = (avail) => (status ? statusTexts(status).find((t) => width(t) + 1 <= avail) ?? "" : "");
+  // An alert: named while what follows it fits beside it, else its mark alone, ahead of the rest.
+  const beside = (avail, rest) => pick(avail - rest) || pick(Math.min(avail, width(status.mark) + 1));
+  // An alert leaves the keys' glyphs their room when it can, collapsed.
+  let said = urgent ? beside(room, ui.collapsed ? width(COLLAPSED_KEYS[1]) + 2 : 0) : "";
+  let info = "", keys = "", infoRoom = room - (said ? width(said) + 1 : 0);
   if (ui.collapsed) {
     // Collapsed, the title line carries the peaks and the machine's CPU and memory,
     // and its network when there's room.
@@ -1178,28 +1254,34 @@ function header(cols) {
     parts.push(`cpu ${pct(s.cpu)}`, `mem ${pct(s.mem && memPercent(s.mem))}`);
     info = parts.join(" · ");
     const [words, glyphs] = COLLAPSED_KEYS;
-    keys = width(info) + 2 + width(words) <= room ? words : width(glyphs) <= room ? glyphs : "";
+    keys = width(info) + 2 + width(words) <= infoRoom ? words : width(glyphs) <= infoRoom ? glyphs : "";
     if (keys) infoRoom -= width(keys) + 2;
     const net = `${info} · net ${label(s.net, (n) => `↓${shortBytes(n.rx)} ↑${shortBytes(n.tx)}`)}`;
     if (width(net) <= infoRoom) info = net;
+    if (status && !urgent) said = pick(infoRoom - width(info));
+    if (!urgent && said) infoRoom -= width(said) + 1;
   } else {
     const times = ui.profiles.map((p) => p.updatedAt).filter(Boolean).map(Date.parse).filter(Number.isFinite);
     if (ui.lastLive && now - ui.lastLive < 60000) info = "updated just now";
     else if (times.length) info = `updated ${ago(new Date(Math.max(...times)).toISOString(), now)}`;
+    if (status && !urgent) said = pick(infoRoom - width(info));
+    if (!urgent && said) infoRoom -= width(said) + 1;
   }
+  const sw = said ? width(said) + 1 : 0;
   const infoText = [infoRoom > 6 ? fit(info, infoRoom) : "", keys].filter(Boolean).join("  ");
   // A roomier button when the line has the space for it.
-  if (room - width(infoText) >= 2) refreshLabel = `  ${refreshText}  `;
+  if (room - sw - width(infoText) >= 2) refreshLabel = `  ${refreshText}  `;
   const sep = infoText ? " " : "";
-  const gap = Math.max(1, cols - width(title) - width(infoText) - sep.length - width(refreshLabel) - 1);
+  const gap = Math.max(1, cols - width(title) - sw - width(infoText) - sep.length - width(refreshLabel) - 1);
   ui.buttons.push({ row: 0, from: 0, to: width(title) + 1, action: toggleCollapsed });
   // Expanded, the button, the "updated …" text before it and the rest of the row all
   // refresh: a one-row button is an easy target to miss. Collapsed, it starts at the
   // label, so a click on the summary expands the panel instead.
-  const at = width(title) + gap + width(infoText) + sep.length;
-  const from = ui.collapsed ? at : Math.max(width(title) + 2, at - width(infoText) - sep.length - 2);
+  // The status isn't a button: a click on it falls through to expand or collapse.
+  const at = width(title) + sw + gap + width(infoText) + sep.length;
+  const from = ui.collapsed ? at : Math.max(width(title) + sw + 2, at - width(infoText) - sep.length - 2);
   ui.buttons.push({ row: 0, from, to: Math.max(cols, at + width(refreshLabel)), action: refresh });
-  return bold(title) + " ".repeat(gap) + dim(infoText) + sep + refreshColor(refreshLabel);
+  return bold(title) + (said ? " " + status.style(said) : "") + " ".repeat(gap) + dim(infoText) + sep + refreshColor(refreshLabel);
 }
 
 const FOOTER = [{ text: " r refresh", action: () => refresh() }, { text: "c collapse", action: () => toggleCollapsed() }, { text: "q close", action: () => quit() }, { text: "d details", action: () => toggleDetails() }];
@@ -1314,6 +1396,8 @@ function main() {
   setInterval(() => { if (!ui.refreshing) load(); }, POLL);
   // Sampled while collapsed too: the title line shows CPU and memory then.
   setInterval(sampleStats, STATS);
+  // Claude Code's status: the tick only reads once the last answer is a minute old.
+  setInterval(() => pollStatus(), STATS);
   // The dots blink once a second; nothing redraws for them when none is shown.
   setInterval(() => { if (dotBlinks(process.stdout.columns || 60)) { ui.blink = !ui.blink; draw(); } }, BLINK);
 
@@ -1322,6 +1406,7 @@ function main() {
 
   draw();
   sampleStats();
+  pollStatus();
   load().then(resize).then(draw);
   // After load() has looked for mcc, which it does before its first await.
   follow();
@@ -1336,4 +1421,6 @@ else module.exports = {
   parseHere, follow, load, refresh, resetHere: () => { target = null; hereDir = null; locating = false; lookups++; ui.here = null; mcc = null; },
   parseProcStat, cpuPercent, parseMeminfo, parseVmStat, parseNetDev, parseNetstat, parseDiskstats, parseIoreg, rate, step, formatBytes, formatRate, shortBytes, formatPair, memPercent, diskPercent, parseStatfs, readDisk, readout, label,
   cpuTimes, readStats, applyStats, resetStats, statsRows, statsParts, dotBlinks, isOnline, readOnline, header, refreshButton, footerButtons,
+  // Claude Code's status in the title line: one read, and the tick that decides on one.
+  fetchStatus, pollStatus, STATUS_POLL, STATUS_URL,
 };

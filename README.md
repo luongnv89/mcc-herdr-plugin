@@ -6,7 +6,7 @@ small pane at the bottom-left of the tab, right under the sidebar's agent list. 
 this machine's CPU, memory, disk space, network speed and disk read/write speed.
 
 ```
- ▾ mcc usage                                                            updated 4m ago  ↻ refresh
+ ▾ mcc usage ● Claude Code operational                                  updated 4m ago  ↻ refresh
  cpu 12% · mem 27.0/32.0 GB · disk 822.1/926.4 GB 89%
  net ↓1.2 MB/s ↑40 KB/s · io r 12 MB/s w 3.1 MB/s
 ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -38,8 +38,12 @@ Press `d` for the details: what else mcc knows about each account, in place of t
 The rows are in order of weekly use, least first, as `mcc usage` sorts them by default.
 Devin is included. An account without a weekly number comes after those with one, and
 API-key profiles come last. Each row starts with its number in that order and shows a
-bar, the percent used and the time until the window resets. As in `mcc usage`, `!`
-marks 80% or more and `!!` marks 95% or more. The default account's name is in cyan.
+bar, the percent used and the time until the window resets. As the pane narrows, the
+bars go first, then the `5h` and `wk` labels (the 5-hour window is always the first
+column, the weekly one the second), then the 5-hour countdown, then the weekly one, so
+a narrow pane still shows when the week resets: `12%  3h40  81%!  5d16h`, then
+`12%  81%!  5d16h`, then `12%  81%!`. As in `mcc usage`, `!` marks 80% or more and
+`!!` marks 95% or more. The default account's name is in cyan.
 
 A green `►` in place of the row's leading space marks the profile `mcc run` would
 start in the folder of the pane you work in. That's the focused pane of the panel's
@@ -103,7 +107,9 @@ Narrower still, the disk goes first, then the io dot, then the net dot.
 ## Install
 
 You need Node 20 or later, Herdr 0.9.5 or later, and [mcc](https://github.com/luongnv89/mcc) on your `PATH`. If Herdr's
-server can't find `mcc`, set `MCC_BIN` to its full path.
+server can't find `mcc`, set `MCC_BIN` to its full path. For Claude Code's status, the
+machine Herdr runs on needs HTTPS access to `status.claude.com`; without it, the status
+shows as unknown and the rest of the panel works as before.
 
 ```bash
 herdr plugin install luongnv89/mcc-herdr-plugin
@@ -159,6 +165,22 @@ at least a tenth of its height, so a collapsed pane still shows a few rows. Expa
 fits the pane to its rows again, up to 60% of the split. The panel remembers whether
 it was collapsed.
 
+**Claude Code's status:** the title row names Claude Code's own service status after
+`mcc usage`, from its component on [status.claude.com](https://status.claude.com):
+**● Operational** in green, **▲ Degraded** in yellow, **✕ Partial outage** or
+**✕ Outage** in red, **◆ Maintenance** in cyan, or a dim **? Status unknown** when it
+can't be read. In a wide pane it reads `● Claude Code operational`; narrower,
+`● Operational`, then the mark alone. Operational and unknown take only the room the
+rest of the row leaves, never cutting the summary or the "updated …" text, so a
+collapsed panel at 36 columns keeps its keys and shows none; a degraded, outage or
+maintenance state goes first, ahead of the summary and the keys. It's read when the
+panel opens, then again once the answer is a minute old, collapsed or not, and gives
+up after 10 seconds. `? Status unknown` means the panel couldn't read
+`https://status.claude.com/api/v2/components.json` in time, or found no Claude Code
+component in a state it knows: check that Herdr's machine reaches it
+(`curl -sS https://status.claude.com/api/v2/components.json`). It tries again a
+minute later.
+
 **Refresh** runs `mcc usage --all`, which looks up every account's usage live with
 that account's own login and saves the result to mcc's cache. It sends each
 account's OAuth token to Anthropic's undocumented, rate-limited usage endpoint, so it
@@ -194,11 +216,15 @@ Herdr runs the plugin as your user. The panel:
   `/usr/sbin/ioreg -r -c IOBlockStorageDevice -l -w0 -d2`. On Linux it's
   `/proc/meminfo`, `/proc/net/dev`, `/proc/diskstats`, `/sys/devices/virtual/net`
   and `/sys/block`. On both, it adds a `statfs` call on `/` (no program);
+- requests `https://status.claude.com/api/v2/components.json` with Node's `fetch` when
+  it opens, then once the last answer is a minute old, giving up after 10 seconds, for
+  Claude Code's status. The request carries no token and nothing about your accounts;
 - runs `herdr api snapshot` and `herdr pane resize` to fit its height;
 - writes only to the plugin's state dir: whether it was collapsed, and a file naming
   its pane so the toggle action can find and close it.
 
-It sends nothing anywhere itself. A refresh makes mcc send each account's login to
+It sends nothing anywhere itself, except the status request to status.claude.com
+above. A refresh makes mcc send each account's login to
 Anthropic's usage endpoint.
 
 The CPU comes from Node's `os.cpus()`. On macOS, memory used is counted as Activity
@@ -225,12 +251,12 @@ own version: a **Usage** section in the left sidebar, right under **Agents**.
  Agents                                  ◷
  …
 ──────────────────────────────────────────
- Usage                               ↻  👁
+ Usage ● Operational                ↻  👁
  CPU 12%  Mem 27.0/32.0 GB  Net ↓1.2 MB/s…
- updated 3m ago              5h      week
- default            ▬▬── 47%    ▬─── 24%
- csdaisy            ──── 0%     ▬─── 13%
- work               ▬─── 12%    ▬▬── 38%
+ updated 3m ago          5h        week
+ csdaisy            0%  3h21    13%  2d22h
+ work              12%  51m     38%  1d1h
+ default           47%  3h21    81%! 3d8h
 ──────────────────────────────────────────
  ⚙ Settings
 ```
@@ -243,6 +269,11 @@ own version: a **Usage** section in the left sidebar, right under **Agents**.
   API-key profiles last. Devin's first bar is its daily window. An API-key profile
   shows its spend this month (`$4.60 of $50.00 (9%)`) instead of bars, and never a ⚠
   or an `mcc login` line.
+- Each row shows a window's percent, with mcc's `!` from 80% and `!!` from 95%, and
+  the time until it resets. As in the terminal panel, a wider sidebar adds a bar
+  before each percent (about 290 px and up), and a narrower one drops the bars first,
+  then the 5-hour reset time (under about 238 px), then the weekly one (under about
+  200 px), so a narrow sidebar still shows when the week resets.
 - Hover a row for each window's percent, when it resets and how old the numbers
   are. Green under 80%, yellow from 80%, red from 95%; numbers more than an hour old
   show faded, with their age (◷ 3h) beside the name. A name in yellow with ⚠ has a
@@ -251,9 +282,20 @@ own version: a **Usage** section in the left sidebar, right under **Agents**.
 - The line under the title is this machine's CPU, memory and network, updated
   every 5 seconds while the values show; hover it for the detail. CPU and memory
   take the same colours. One it can't read says `unavailable`, and the rest still show.
+- After "Usage", the title line names Claude Code's own service status, from its
+  component on [status.claude.com](https://status.claude.com), as the terminal panel
+  does: **● Operational** in green, **▲ Degraded** in yellow, **✕ Partial outage** or
+  **✕ Outage** in red, **◆ Maintenance** in cyan, or a dim **? Status unknown** when it
+  can't be read. A wide sidebar says `● Claude Code operational`; narrower,
+  `● Operational`, then the mark alone; hover it for the word. It shows hidden or not.
+  The section requests `https://status.claude.com/api/v2/components.json` with the
+  app's `fetch` (or `curl` when that fails) once a minute while Herdr's window is on
+  screen, giving up after 10 seconds. The request carries no token and nothing about
+  your accounts.
 - With the sidebar collapsed to its rail, it shows C, M and N lines for the CPU,
   memory and download rate, then each account's 5-hour percent (faded when stale,
-  ⚠ for a problem), under a 👁 button that shows or hides them.
+  ⚠ for a problem), under a 👁 button that shows or hides them, with the status's
+  mark beside it.
 
 ### Install
 
@@ -340,7 +382,7 @@ panel opens.
 - `test/`: unit tests for reading mcc's JSON, the rows and the details at every
   width, API-key and Devin rows, the `►` mark against a scripted Herdr and mcc
   (`here.test.js`), the pane's height after fits and drags (`resize.test.js`), finding
-  mcc again on each read (`cache.test.js`), how `bind-key` picks a key and edits the config, the app mod's helpers,
+  mcc again on each read (`cache.test.js`), Claude Code's status against a stand-in `fetch`, how `bind-key` picks a key and edits the config, the app mod's helpers,
   the machine stats parsers (fixtures in `test/system-fixtures.js`) and where the
   installer puts the block.
 

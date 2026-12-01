@@ -4,6 +4,8 @@
 
 The terminal panel now does everything rex-mcc, its Rex twin, does.
 
+- **Claude Code's status on the title row.** After `mcc usage`, the title row names Claude Code's service status from its component on [status.claude.com](https://status.claude.com): **● Operational** in green, **▲ Degraded** in yellow, **✕ Partial outage** or **✕ Outage** in red, **◆ Maintenance** in cyan, or a dim **? Status unknown** when it can't be read. A wide pane says `● Claude Code operational`; narrower, `● Operational`, then the mark alone. Operational and unknown use only the room the rest of the row leaves; a degraded, outage or maintenance state goes ahead of the summary and the keys. The panel requests `https://status.claude.com/api/v2/components.json` with Node's `fetch` when it opens, then again once the answer is a minute old, and gives up after 10 seconds.
+- **Reset times in a narrow pane.** As the pane narrows, the bars go, then the `5h` and `wk` labels (`12%  3h40  81%!  5d16h`), then the 5-hour countdown, so the weekly reset is the last one left (`12%  81%!  5d16h`), then the weekly countdown (`12%  81%!`). Before, the countdowns went before the labels did. The narrowest panes still get `12/81%!`. A stale row's `2h ago` no longer holds back room in the bars view; as in rex-mcc, a narrow pane may cut it.
 - **Details view.** `d` (or **d details** in the footer) swaps the bars for when each account was last used, when its login ends, how old its numbers are and when each window resets as a clock time. In a pane about 91 columns or wider, the last use and login end also show beside the bars.
 - **Where you work.** A green `►` marks the profile `mcc run` would start in the folder of the focused pane of the panel's tab, as `mcc here` reports it, and follows you from pane to pane within about 2 seconds.
 - **API-key profiles** show their estimated spend this month, with a bar of their budget, instead of windows, and never a ⚠ or an `mcc login` line.
@@ -15,6 +17,7 @@ The terminal panel now does everything rex-mcc, its Rex twin, does.
 - **Height.** The panel grows to show every account, even past 60% of the split, snaps back when dragged shorter than its accounts, and refits when a pane is added to or closed in the tab or when it crosses 55 columns. Resizing no longer blocks the panel while Herdr answers.
 - mcc is looked up again for each cache read and refresh, so a moved mcc is found.
 - A login past its end reads `login ended` in the notice, in the panel and the app, instead of `login ends in now`.
+- **Herdr app: Claude Code's status and reset times.** The Usage section's title line names Claude Code's service status as the terminal panel does (`● Claude Code operational`, `● Operational`, then the mark alone as the sidebar narrows; on the rail, the mark beside 👁), read from status.claude.com once a minute while the window is on screen. Each row now shows when each window resets and mcc's `!`/`!!`, and narrows as the terminal panel does: the bars go first, then the 5-hour reset time, then the weekly one.
 - **Herdr app.** The Usage section orders accounts the same way, shows an API-key profile's spend instead of bars (with no ⚠ or `mcc login` line), Devin's daily window and overage balance, and `devin auth login` for Devin.
 
 ## 0.2.0 (2026-11-11)

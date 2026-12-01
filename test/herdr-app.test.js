@@ -380,3 +380,50 @@ test("main --uninstall takes the block out of every layout of yours, then the mo
   assert.ok(pathTo(JSON.parse(fs.readFileSync(path.join(home, "layouts", "other.json.bak-mcc-usage"), "utf8")), "mcc-usage"), "backed up before the edit");
   assert.ok(!fs.existsSync(mod));
 });
+
+
+// ── As the terminal panel: rows that narrow, and Claude Code's status ─────────
+
+test("cellLayout drops the bars, then the 5-hour reset time, then the weekly one, as the sidebar narrows", async () => {
+  const { cellLayout, cellsWidth, CELL } = await usage();
+  const steps = [];
+  for (let w = 480; w >= 120; w--) {
+    const l = cellLayout(w);
+    const s = l.bars ? "bars" : l.reset ? "both" : l.resetWeek ? "week" : "bare";
+    if (steps.at(-1) !== s) steps.push(s);
+    // What it picks fits beside the name, down to the narrowest.
+    if (s !== "bare") assert.ok(cellsWidth(l) <= w - CELL.pad - CELL.name - CELL.rowGap, `${w}px`);
+  }
+  assert.deepEqual(steps, ["bars", "both", "week", "bare"]);
+  // Bars only ever come with both reset times.
+  for (let w = 120; w <= 480; w++) { const l = cellLayout(w); if (l.bars) assert.ok(l.reset && l.resetWeek); if (l.reset) assert.ok(l.resetWeek); }
+  // The default sidebar (268 px) keeps both reset times.
+  assert.deepEqual(cellLayout(268), { bars: false, reset: true, resetWeek: true });
+});
+
+test("Claude Code's status: its component's state, unknown for anything else, a minute between reads", async () => {
+  const { statusState, statusDue, STATUS, STATUS_POLL, STATUS_URL } = await usage();
+  const comps = (status, name = "Claude Code") => ({ components: [{ name: "claude.ai", status: "major_outage" }, { name, status }] });
+  for (const s of ["operational", "degraded_performance", "partial_outage", "major_outage", "under_maintenance"]) assert.equal(statusState(comps(s)), s);
+  assert.equal(statusState(comps("operational", " claude code ")), "operational");
+  for (const bad of [null, {}, { components: null }, { components: [{ name: "claude.ai", status: "operational" }] }, comps("on_fire"), comps(7)]) assert.equal(statusState(bad), "unknown");
+  assert.equal(STATUS_URL, "https://status.claude.com/api/v2/components.json");
+  // Each state has a mark of its own kind, so it reads without colour.
+  assert.notEqual(STATUS.operational.mark, STATUS.degraded_performance.mark);
+  assert.notEqual(STATUS.operational.mark, STATUS.major_outage.mark);
+  assert.equal(statusDue(null, NOW), true);
+  assert.equal(statusDue({ at: NOW - STATUS_POLL + 1 }, NOW), false);
+  assert.equal(statusDue({ at: NOW - STATUS_POLL }, NOW), true);
+});
+
+test("the status says as much as the header has room for: named, its word, then its mark", async () => {
+  const { statusText } = await usage();
+  assert.equal(statusText("operational", 400), "● Claude Code operational");
+  assert.equal(statusText("operational", 100), "● Operational");
+  assert.equal(statusText("operational", 20), "●");
+  assert.equal(statusText("operational", 0), "●");
+  assert.equal(statusText("major_outage", 400), "✕ Claude Code outage");
+  assert.equal(statusText("under_maintenance", 90), "◆ Maintenance");
+  assert.equal(statusText("unknown", 400), "? Claude Code status unknown");
+  assert.equal(statusText("nonsense", 400), "? Claude Code status unknown");
+});
